@@ -60,6 +60,7 @@ private:
     PasswordEdit *m_sftpPassword, *m_sftpKeyPass;
     QLineEdit *m_davUrl, *m_davUser;
     PasswordEdit *m_davPassword;
+    class QCheckBox *m_davInsecure;
     class QCheckBox *m_gdCustom;
     QLineEdit *m_gdClientId, *m_gdFolder;
     PasswordEdit *m_gdClientSecret;

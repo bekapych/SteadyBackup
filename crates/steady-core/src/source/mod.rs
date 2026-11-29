@@ -66,11 +66,12 @@ pub fn prepare(
     attempts: u32,
 ) -> Result<Prepared> {
     match source {
-        Source::Files { paths, user, password, include, exclude, date_filter, vss, kind, full_every, .. } => files::prepare(
+        Source::Files { paths, user, password, insecure_tls, include, exclude, date_filter, vss, kind, full_every, .. } => files::prepare(
             &files::FilesParams {
                 paths,
                 user: user.as_deref(),
                 password: reveal_opt(password.as_deref())?.as_deref(),
+                insecure_tls: *insecure_tls,
                 include,
                 exclude,
                 date_filter,

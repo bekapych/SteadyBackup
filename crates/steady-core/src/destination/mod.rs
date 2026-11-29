@@ -62,10 +62,11 @@ pub fn open(dest: &Destination, data_dir: &Path) -> Result<Box<dyn Target>> {
                 post_command: post_command.clone().filter(|s| !s.is_empty()),
             })?)
         }
-        Destination::WebDav { url, user, password } => Box::new(webdav::WebDavTarget::new(
+        Destination::WebDav { url, user, password, insecure_tls } => Box::new(webdav::WebDavTarget::new(
             url,
             user.as_deref(),
             reveal_opt(password.as_deref())?.as_deref(),
+            *insecure_tls,
         )?),
         Destination::GoogleDrive { folder, client_id, client_secret, refresh_token, email, .. } => {
             // Без своего OAuth-клиента используется встроенный клиент SteadyBackup.

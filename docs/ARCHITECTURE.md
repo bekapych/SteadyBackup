@@ -133,7 +133,7 @@ SFTP поддерживает только `modified`. Отфильтрован�
 | **PostgreSQL** | `format: custom` (умолчание) — `pg_dump -Fc` по каждой базе (`<база>.dump`, восстановление `pg_restore`); `format: plain` — `pg_dump -Fp` (`<база>.sql`, восстановление `psql`, 7-Zip сжимает текст). Пустой список — все базы из `pg_database` (через `psql`). Опционально `pg_dumpall --globals-only` → `globals.sql`. Проверка `verify` — `pg_restore --list` только для `custom`, для SQL не выполняется. Пароль через `PGPASSWORD`; имя базы передаётся как `dbname='…'`. Утилиты из одного каталога `bin`, проверка `acl::check_trusted_exe`. Подключение типа `postgresql` (`host`, `port`, `user`, `password`). | Полная |
 | **MySQL по SSH** (`source/mysql.rs`) | Вход по SSH (`ssh.rs`, russh, сжатие zlib), на сервере `sh -c` запускает `mysqldump`/`mariadb-dump --single-transaction --databases <база>`; вывод канала пишется в `<база>.sql`. Учётные данные MySQL — через stdin во временный файл 0600 (`--defaults-extra-file`), имя базы — в одинарных кавычках (`ssh::sh_quote`). Пусто — все базы из `SHOW DATABASES` без системных. Проверка — строка `-- Dump completed`. Повтор каждой базы через новое соединение, `separate_archives`. | Полная |
 | **Файлы по SSH** (`source/sshfiles.rs`) | SFTP поверх того же входа: обход каталогов в ширину, скачивание изменённых файлов. Каталог изменений, манифест и правила «удалён / не прочитан» общие с `files.rs` (`Run`, `finish`); mtime SFTP — секунды. | Полная / Инкр. / Дифф. |
-| **Файлы** | Локальные пути, UNC (SMB), WebDAV. Для локальных томов — один аварийно согласованный VSS-снимок-набор без writers (`VSS_CTX_FILE_SHARE_BACKUP`), чтение через snapshot device object и удаление снимка после обхода; UNC/WebDAV — напрямую. Настройка `vss` (по умолчанию включена). Каталог состояния — JSON (путь, размер, mtime). | Полная / Инкр. / Дифф. |
+| **Файлы** | Локальные пути, UNC (SMB), WebDAV. Для локальных томов — один аварийно согласованный VSS-снимок-набор без writers (`VSS_CTX_FILE_SHARE_BACKUP`), чтение через snapshot device object и удаление снимка после обхода; UNC/WebDAV — напрямую. Настройка `vss` (по умолчанию включена). Для WebDAV `insecure_tls` (напрямую или из подключения `web_dav`) отключает проверку TLS-сертификата; по умолчанию проверка включена. Каталог состояния — JSON (путь, размер, mtime). | Полная / Инкр. / Дифф. |
 | **Hyper-V** | Production checkpoint (VSS внутри гостя) → копирование VHDX/конфигурации → слияние checkpoint. Через WMI `root\virtualization\v2`. Этап 1: `Export-VM` (просто и надёжно). Этап 2: RCT (Resilient Change Tracking) для инкрементных копий. | Полная (→ Инкр. на RCT) |
 
 ### Логика инкрементных/дифференциальных копий файлов
@@ -151,7 +151,7 @@ SFTP поддерживает только `modified`. Отфильтрован�
 | SMB / Samba | UNC-путь + `WNetAddConnection2` с учётными данными задания |
 | SFTP | `russh` + `russh-sftp` (чистый Rust), ключ или пароль |
 | SSH | Тот же канал + выполнение команд (post-команды на сервере, `scp`-совместимость не нужна) |
-| WebDAV | `reqwest`: PUT / MKCOL / PROPFIND / DELETE, Basic/Digest |
+| WebDAV | `ureq`: PUT / MKCOL / PROPFIND / DELETE, Basic. `insecure_tls` (по умолчанию `false`) отключает проверку TLS-сертификата для NAS с самоподписанным сертификатом; включать только в доверенной сети. |
 | Google Drive | OAuth2 (installed app, loopback-redirect, PKCE), refresh-token в DPAPI; resumable upload API v3 |
 
 Общий трейт: `put(file)`, `list(prefix)`, `delete(path)`, `mkdir`. На нём же построена ротация.

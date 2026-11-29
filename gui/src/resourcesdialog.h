@@ -73,6 +73,7 @@ private:
     QLineEdit *m_server;
     QLineEdit *m_user;
     PasswordEdit *m_password;
+    class QCheckBox *m_davInsecure;
     QLabel *m_serverLabel;
     class QSpinBox *m_port;
     QLabel *m_portLabel;

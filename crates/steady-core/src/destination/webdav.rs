@@ -34,7 +34,7 @@ pub struct WebDavClient {
 }
 
 impl WebDavClient {
-    pub fn new(url: &str, user: Option<&str>, password: Option<&str>) -> Result<Self> {
+    pub fn new(url: &str, user: Option<&str>, password: Option<&str>, insecure_tls: bool) -> Result<Self> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             bail!("WebDAV: URL должен начинаться с http:// или https://");
         }
@@ -44,7 +44,9 @@ impl WebDavClient {
             None => (url, "/"),
         };
         let base_path = format!("{}/", decode(path).trim_end_matches('/'));
+        let tls = ureq::tls::TlsConfig::builder().disable_verification(insecure_tls).build();
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .http_status_as_error(false)
             .allow_non_standard_methods(true)
             .timeout_connect(Some(Duration::from_secs(30)))
@@ -290,8 +292,8 @@ pub struct WebDavTarget {
 }
 
 impl WebDavTarget {
-    pub fn new(url: &str, user: Option<&str>, password: Option<&str>) -> Result<Self> {
-        Ok(Self { client: WebDavClient::new(url, user, password)?, ready: false })
+    pub fn new(url: &str, user: Option<&str>, password: Option<&str>, insecure_tls: bool) -> Result<Self> {
+        Ok(Self { client: WebDavClient::new(url, user, password, insecure_tls)?, ready: false })
     }
 
     fn prepare(&mut self) -> Result<()> {
@@ -383,11 +385,20 @@ mod tests {
     }
 
     #[test]
+    fn tls_verification_can_be_disabled_for_nas() {
+        let secure = WebDavClient::new("https://nas/dav", None, None, false).unwrap();
+        assert!(!secure.agent.config().tls_config().disable_verification());
+
+        let insecure = WebDavClient::new("https://nas/dav", None, None, true).unwrap();
+        assert!(insecure.agent.config().tls_config().disable_verification());
+    }
+
+    #[test]
     fn url_encoding() {
-        let c = WebDavClient::new("https://h/dav/%D0%91%D1%8D%D0%BA%D0%B0%D0%BF", None, None).unwrap();
+        let c = WebDavClient::new("https://h/dav/%D0%91%D1%8D%D0%BA%D0%B0%D0%BF", None, None, false).unwrap();
         assert_eq!(c.base_path, "/dav/Бэкап/");
         assert_eq!(c.url("a b/c#.7z"), "https://h/dav/%D0%91%D1%8D%D0%BA%D0%B0%D0%BF/a%20b/c%23.7z");
-        let c = WebDavClient::new("http://h:8080", None, None).unwrap();
+        let c = WebDavClient::new("http://h:8080", None, None, false).unwrap();
         assert_eq!(c.base_url(), "http://h:8080/");
         assert_eq!(c.url("x"), "http://h:8080/x");
     }

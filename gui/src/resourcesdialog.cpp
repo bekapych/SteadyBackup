@@ -6,6 +6,7 @@
 #include "util.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
@@ -431,6 +432,9 @@ ConnectionDialog::ConnectionDialog(const QJsonObject &c, QWidget *parent) : QDia
     m_user = new QLineEdit(c.value("user").toString());
     m_password = new PasswordEdit;
     m_password->setStored(c.value("password").toString());
+    m_davInsecure = new QCheckBox(tr("Не проверять TLS-сертификат (небезопасно)"));
+    m_davInsecure->setChecked(c.value("insecure_tls").toBool(false));
+    m_davInsecure->setToolTip(tr("Для NAS с самоподписанным сертификатом. Используйте только в доверенной сети."));
     m_keyFile = new QLineEdit(c.value("key_file").toString());
     m_keyFile->setPlaceholderText(tr("необязательно: закрытый ключ OpenSSH"));
     auto *browse = new QPushButton(tr("Обзор…"));
@@ -454,10 +458,12 @@ ConnectionDialog::ConnectionDialog(const QJsonObject &c, QWidget *parent) : QDia
         const bool sql = m_type->currentData() == "ms_sql";
         const bool pg = m_type->currentData() == "postgresql";
         const bool ssh = m_type->currentData() == "ssh";
+        const bool dav = m_type->currentData() == "web_dav";
         m_server->setVisible(sql || pg || ssh);
         m_serverLabel->setVisible(sql || pg || ssh);
         m_port->setVisible(pg || ssh);
         m_portLabel->setVisible(pg || ssh);
+        m_davInsecure->setVisible(dav);
         // Порт по умолчанию следует за типом; заданный вручную не трогаем.
         if (m_port->value() == 22 || m_port->value() == 5432) m_port->setValue(ssh ? 22 : 5432);
         for (QWidget *w : std::initializer_list<QWidget *>{m_keyRow, m_keyLabel, m_keyPass, m_keyPassLabel, m_hostKey,
@@ -485,6 +491,7 @@ ConnectionDialog::ConnectionDialog(const QJsonObject &c, QWidget *parent) : QDia
     f->addRow(m_portLabel, m_port);
     f->addRow(tr("Пользователь:"), m_user);
     f->addRow(tr("Пароль:"), m_password);
+    f->addRow(m_davInsecure);
     f->addRow(m_keyLabel, m_keyRow);
     f->addRow(m_keyPassLabel, m_keyPass);
     f->addRow(m_hostKeyLabel, m_hostKey);
@@ -501,6 +508,7 @@ QJsonObject ConnectionDialog::value() const {
                   {"user", util::optString(m_user->text())},
                   {"password", m_password->value()}};
     if (m_type->currentData() == "ms_sql") c["server"] = m_server->text().trimmed();
+    if (m_type->currentData() == "web_dav") c["insecure_tls"] = m_davInsecure->isChecked();
     if (m_type->currentData() == "postgresql") {
         c["host"] = util::optString(m_server->text());
         c["port"] = m_port->value();

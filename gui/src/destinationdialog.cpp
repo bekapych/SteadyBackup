@@ -147,6 +147,8 @@ DestinationEditor::DestinationEditor(QWidget *parent) : QWidget(parent) {
         m_davUrl->setPlaceholderText(QStringLiteral("https://webdav.yandex.ru/Backup"));
         m_davUser = new QLineEdit;
         m_davPassword = new PasswordEdit;
+        m_davInsecure = new QCheckBox(tr("Не проверять TLS-сертификат (небезопасно)"));
+        m_davInsecure->setToolTip(tr("Для NAS с самоподписанным сертификатом. Используйте только в доверенной сети."));
         f->addRow(tr("URL:"), m_davUrl);
         auto *httpWarn = new QLabel(tr("Пароль по http:// передаётся открытым текстом. Используйте https://."));
         httpWarn->setWordWrap(true);
@@ -158,6 +160,7 @@ DestinationEditor::DestinationEditor(QWidget *parent) : QWidget(parent) {
         f->addRow(httpWarn);
         f->addRow(tr("Пользователь:"), m_davUser);
         f->addRow(tr("Пароль:"), m_davPassword);
+        f->addRow(m_davInsecure);
     }
     { // google drive
         auto *f = page(m_pages);
@@ -269,6 +272,7 @@ void DestinationEditor::load(const QJsonObject &d) {
         m_davUrl->setText(d.value("url").toString());
         m_davUser->setText(d.value("user").toString());
         m_davPassword->setStored(d.value("password").toString());
+        m_davInsecure->setChecked(d.value("insecure_tls").toBool(false));
     }
     if (t == "google_drive") {
         const QString cid = d.value("client_id").toString();
@@ -306,6 +310,7 @@ QJsonObject DestinationEditor::value() const {
         d["url"] = m_davUrl->text().trimmed();
         d["user"] = optString(m_davUser->text());
         d["password"] = m_davPassword->value();
+        d["insecure_tls"] = m_davInsecure->isChecked();
     }
     if (t == "google_drive") {
         const bool custom = m_gdCustom->isChecked();

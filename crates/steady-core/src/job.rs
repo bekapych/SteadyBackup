@@ -350,6 +350,9 @@ pub enum Source {
         user: Option<String>,
         #[serde(default)]
         password: Option<String>,
+        /// Не проверять TLS-сертификат WebDAV (для NAS с самоподписанным сертификатом).
+        #[serde(default)]
+        insecure_tls: bool,
         #[serde(default)]
         include: Vec<String>,
         #[serde(default)]
@@ -902,6 +905,9 @@ pub enum Destination {
         user: Option<String>,
         #[serde(default)]
         password: Option<String>,
+        /// Не проверять TLS-сертификат (для NAS с самоподписанным сертификатом).
+        #[serde(default)]
+        insecure_tls: bool,
     },
     GoogleDrive {
         /// Устаревшее: имя учётной записи из `<data>\gdrive\<account>.json` (команда `steady gdrive-auth`).
@@ -1082,6 +1088,22 @@ mod tests {
     fn old_archive_options_use_one_common_archive() {
         let j = job(r#"{"type":"files","paths":["C:\\x"],"kind":"full"}"#);
         assert_eq!(j.archive.mode, ArchiveMode::Single);
+    }
+
+    #[test]
+    fn webdav_destination_tls_defaults_to_secure() {
+        let old: Destination = serde_json::from_str(
+            r#"{"type":"web_dav","url":"https://nas/dav","user":"backup","password":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(old, Destination::WebDav { insecure_tls: false, .. }));
+
+        let insecure: Destination = serde_json::from_str(
+            r#"{"type":"web_dav","url":"https://nas/dav","insecure_tls":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(&insecure, Destination::WebDav { insecure_tls: true, .. }));
+        assert_eq!(serde_json::to_value(insecure).unwrap()["insecure_tls"], true);
     }
 
     /// Старые задания: без перезапусков, прежние 5 попыток отправки и одна — остального.

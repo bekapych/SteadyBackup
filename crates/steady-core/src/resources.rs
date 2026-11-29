@@ -47,6 +47,9 @@ pub enum ConnectionKind {
         user: Option<String>,
         #[serde(default)]
         password: Option<String>,
+        /// Не проверять TLS-сертификат (для NAS с самоподписанным сертификатом).
+        #[serde(default)]
+        insecure_tls: bool,
     },
     /// Пользователь Firebird (обычно SYSDBA). Пароль передаётся gbak через окружение, не в командной строке.
     Firebird {
@@ -136,7 +139,7 @@ impl Connection {
         match &self.kind {
             ConnectionKind::MsSql { user, password, .. }
             | ConnectionKind::OneC { user, password }
-            | ConnectionKind::WebDav { user, password }
+            | ConnectionKind::WebDav { user, password, .. }
             | ConnectionKind::Firebird { user, password }
             | ConnectionKind::PostgreSql { user, password, .. }
             | ConnectionKind::Ssh { user, password, .. } => (user.as_deref(), password.as_deref()),
@@ -362,11 +365,16 @@ impl Resources {
     pub fn resolve_source(&self, s: &Source) -> Result<Source> {
         let mut s = s.clone();
         match &mut s {
-            Source::Files { connection: Some(id), user, password, .. } => {
+            Source::Files { connection: Some(id), user, password, insecure_tls, .. } => {
                 let c = self.connection(id)?;
                 let (u, p) = c.user_password();
+                let insecure = match &c.kind {
+                    ConnectionKind::WebDav { insecure_tls, .. } => *insecure_tls,
+                    _ => false,
+                };
                 *user = u.map(String::from);
                 *password = p.map(String::from);
+                *insecure_tls = insecure;
             }
             Source::OneC { connection: Some(id), user, password, .. }
             | Source::Firebird { connection: Some(id), user, password, .. } => {
@@ -607,7 +615,10 @@ fn same_root(a: &Destination, b: &Destination) -> bool {
             Destination::Sftp { host: h1, port: p1, user: u1, path: x, .. },
             Destination::Sftp { host: h2, port: p2, user: u2, path: y, .. },
         ) => h1 == h2 && p1 == p2 && u1 == u2 && x == y,
-        (Destination::WebDav { url: x, user: u1, .. }, Destination::WebDav { url: y, user: u2, .. }) => x == y && u1 == u2,
+        (
+            Destination::WebDav { url: x, user: u1, insecure_tls: i1, .. },
+            Destination::WebDav { url: y, user: u2, insecure_tls: i2, .. },
+        ) => x == y && u1 == u2 && i1 == i2,
         (
             Destination::GoogleDrive { folder: f1, client_id: c1, refresh_token: r1, .. },
             Destination::GoogleDrive { folder: f2, client_id: c2, refresh_token: r2, .. },
@@ -684,6 +695,51 @@ mod tests {
         assert_eq!((login.host.as_str(), login.user.as_str()), ("example.ru", "deploy"));
         assert_eq!((login.password.as_deref(), login.key_passphrase.as_deref()), (Some("pw"), Some("kp")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn webdav_connection_controls_source_tls() {
+        let old: Connection = serde_json::from_str(
+            r#"{"id":"dav","name":"NAS","type":"web_dav","user":"backup","password":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(old.kind, ConnectionKind::WebDav { insecure_tls: false, .. }));
+        let old_source: Source = serde_json::from_str(
+            r#"{"type":"files","paths":["https://nas/dav"],"kind":"full"}"#,
+        )
+        .unwrap();
+        assert!(matches!(old_source, Source::Files { insecure_tls: false, .. }));
+
+        let d = std::env::temp_dir().join(format!("steady-res-dav-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        let res = Resources::new(&d);
+        res.save_connection(Connection {
+            id: "dav".into(),
+            name: "NAS".into(),
+            kind: ConnectionKind::WebDav { user: None, password: None, insecure_tls: true },
+        })
+        .unwrap();
+        let source: Source = serde_json::from_str(
+            r#"{"type":"files","connection":"dav","paths":["https://nas/dav"],"kind":"full"}"#,
+        )
+        .unwrap();
+        let resolved = res.resolve_source(&source).unwrap();
+        assert!(matches!(resolved, Source::Files { insecure_tls: true, .. }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn webdav_storage_migration_distinguishes_tls_mode() {
+        let secure: Destination = serde_json::from_str(
+            r#"{"type":"web_dav","url":"https://nas/dav","user":"backup"}"#,
+        )
+        .unwrap();
+        let insecure: Destination = serde_json::from_str(
+            r#"{"type":"web_dav","url":"https://nas/dav","user":"backup","insecure_tls":true}"#,
+        )
+        .unwrap();
+        assert!(same_root(&secure, &secure));
+        assert!(!same_root(&secure, &insecure));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub struct FilesParams<'a> {
     pub paths: &'a [String],
     pub user: Option<&'a str>,
     pub password: Option<&'a str>,
+    pub insecure_tls: bool,
     pub include: &'a [String],
     pub exclude: &'a [String],
     pub date_filter: &'a FileDateFilter,
@@ -171,7 +172,7 @@ pub fn prepare(p: &FilesParams, state: &JobState, staging: &Path) -> Result<Prep
             // Каждый источник в своей подпапке: "0_Docs", "1_Projects" ...
             let label = root_label(idx, root);
             if is_dav {
-                scan_webdav(&mut run, &filter, root, &label, p.user, p.password)?;
+                scan_webdav(&mut run, &filter, root, &label, p.user, p.password, p.insecure_tls)?;
             } else {
                 let scan_root = match &snapshots {
                     Some(s) => s.scan_path(root)?,
@@ -458,8 +459,16 @@ fn scan_fs(run: &mut Run, filter: &Filter, root: &Path, label: &str) -> Result<(
     Ok(())
 }
 
-fn scan_webdav(run: &mut Run, filter: &Filter, url: &str, label: &str, user: Option<&str>, pw: Option<&str>) -> Result<()> {
-    let client = WebDavClient::new(url, user, pw)?;
+fn scan_webdav(
+    run: &mut Run,
+    filter: &Filter,
+    url: &str,
+    label: &str,
+    user: Option<&str>,
+    pw: Option<&str>,
+    insecure_tls: bool,
+) -> Result<()> {
+    let client = WebDavClient::new(url, user, pw, insecure_tls)?;
     let files = client.walk().with_context(|| format!("WebDAV-источник {url}"))?;
     for f in files {
         if !filter.accepts(&f.rel) {
@@ -594,6 +603,7 @@ mod tests {
             paths: &paths,
             user: None,
             password: None,
+            insecure_tls: false,
             include: &[],
             exclude: &[],
             date_filter: &options,
@@ -632,6 +642,7 @@ mod tests {
             paths: &paths,
             user: None,
             password: None,
+            insecure_tls: false,
             include: &[],
             exclude: &[],
             date_filter: &options,
@@ -696,6 +707,7 @@ mod tests {
             paths: &paths,
             user: None,
             password: None,
+            insecure_tls: false,
             include: &[],
             exclude: &[],
             date_filter: &date_filter,
@@ -763,6 +775,7 @@ mod tests {
             paths: &paths,
             user: None,
             password: None,
+            insecure_tls: false,
             include: &[],
             exclude: &[],
             date_filter: &date_filter,

@@ -479,7 +479,7 @@ IPC: `list_databases {source}` работает и для `mysql` (нужен `d
   "name": "Docs",
   "source": { "type": "files",
               "paths": ["D:\\Docs", "\\\\srv\\share\\Projects", "https://cloud.example.ru/remote.php/dav/files/user/Work"],
-              "user": "user", "password": "dpapi:...",
+              "user": "user", "password": "dpapi:...", "insecure_tls": false,
               "exclude": ["*.tmp", "~$*", "**/node_modules/**"], "kind": "incremental", "full_every": 7,
               "vss": true, "date_filter": { "field": "modified", "mode": "within", "within_hours": 24 } },
   "destinations": [ { "type": "local", "path": "E:\\Backup\\Docs" } ],
@@ -488,7 +488,10 @@ IPC: `list_databases {source}` работает и для `mysql` (нужен `d
   "schedule": { "type": "interval", "minutes": 120, "from": "08:00:00", "to": "20:00:00" }
 }
 ```
-`user`/`password` в источнике нужны только для WebDAV-путей.
+`user`/`password`/`insecure_tls` в источнике нужны только для WebDAV-путей. Если выбрано `connection`,
+эти значения берутся из подключения WebDAV. `insecure_tls` по умолчанию `false`; значение `true`
+отключает проверку TLS-сертификата для NAS с самоподписанным сертификатом. Это снижает защиту от
+перехвата подключения, поэтому включайте параметр только в доверенной сети.
 
 `vss` (по умолчанию `true`, в том числе для старых заданий) создаёт один временный VSS-снимок-набор
 для всех локальных томов источника и читает файлы из него. Снимок аварийно согласованный (без участия
@@ -555,10 +558,12 @@ VSS-writers приложений), удаляется после подгото�
   "host_key": "SHA256:IkSXHIdKpBRlX0qPtS8nvdFa/gE+G7SVJf13GQIUTaY",
   "path": "/srv/backup/paydesk",
   "post_command": "/usr/local/bin/notify-backup.sh" }
-{ "type": "web_dav", "url": "https://webdav.yandex.ru/Backup", "user": "...", "password": "dpapi:..." }
+{ "type": "web_dav", "url": "https://webdav.yandex.ru/Backup", "user": "...", "password": "dpapi:...", "insecure_tls": false }
 { "type": "google_drive", "account": "office", "folder": "SteadyBackup/PayDesk" }
 ```
 
+* **WebDAV**: `insecure_tls` (по умолчанию `false`) отключает проверку TLS-сертификата для NAS
+  с самоподписанным сертификатом. Используйте только в доверенной сети: иначе подключение можно перехватить.
 * **SFTP**: без `host_key` подключение работает, но в лог пишется отпечаток сервера. Его стоит вписать в задание.
 * **Google Drive**: создайте OAuth-клиент типа «Desktop app» в Google Cloud Console (Drive API),
   затем выполните `steady gdrive-auth office --client-id ... --client-secret ...` на той же машине.
