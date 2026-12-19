@@ -3,8 +3,8 @@
 
 mod cfu;
 mod packages;
-mod platform;
-mod sessions;
+pub(super) mod platform;
+pub(super) mod sessions;
 mod util;
 
 pub use cfu::{parse_update_info, read_sources as read_cfu_sources, UpdateSource};

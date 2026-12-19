@@ -80,7 +80,9 @@ pub fn run_job(ctx: &RunContext, job: &Job) -> Result<RunReport> {
     let pause = |i: u32| crate::util::sleep_cancellable(crate::util::backoff(i));
     let mut attempt = 0;
     // Источники с несколькими базами повторяют каждую базу сами.
-    let outer_attempts = if src.retries_per_item() { 1 } else { job.step_attempts() };
+    // Не отключаем пользователей повторно и не затираем ошибку восстановления доступа.
+    let managed_db = matches!(&src, Source::OneC { sessions, .. } if sessions.enabled());
+    let outer_attempts = if src.retries_per_item() || managed_db { 1 } else { job.step_attempts() };
     let prepared = crate::util::retry("подготовка источника", outer_attempts, pause, || {
         attempt += 1;
         if attempt > 1 {

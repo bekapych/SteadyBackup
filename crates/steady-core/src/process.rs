@@ -58,16 +58,15 @@ thread_local! {
 }
 
 /// Пока guard жив, `run` и `check_cancel` на этом потоке видят флаг задания.
-pub struct CancelGuard;
+pub struct CancelGuard(Option<CancelFlag>);
 
 pub fn enter_cancel(flag: CancelFlag) -> CancelGuard {
-    ACTIVE_CANCEL.with(|c| *c.borrow_mut() = Some(flag));
-    CancelGuard
+    CancelGuard(ACTIVE_CANCEL.with(|c| c.replace(Some(flag))))
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        ACTIVE_CANCEL.with(|c| *c.borrow_mut() = None);
+        ACTIVE_CANCEL.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 

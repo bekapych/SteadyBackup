@@ -123,10 +123,13 @@ impl Job {
         }
         match &mut self.source {
             Source::Files { password, .. }
-            | Source::OneC { password, .. }
             | Source::MsSql { password, .. }
             | Source::Firebird { password, .. }
             | Source::PostgreSql { password, .. } => p(password)?,
+            Source::OneC { password, unlock_code, .. } => {
+                p(password)?;
+                p(unlock_code)?;
+            }
             Source::OneCUpdate { password, cluster_password, .. } => {
                 p(password)?;
                 p(cluster_password)?;
@@ -163,10 +166,13 @@ impl Job {
     pub fn reveal_secrets(&mut self) -> anyhow::Result<()> {
         match &mut self.source {
             Source::Files { password, .. }
-            | Source::OneC { password, .. }
             | Source::MsSql { password, .. }
             | Source::Firebird { password, .. }
             | Source::PostgreSql { password, .. } => reveal_opt(password)?,
+            Source::OneC { password, unlock_code, .. } => {
+                reveal_opt(password)?;
+                reveal_opt(unlock_code)?;
+            }
             Source::OneCUpdate { password, cluster_password, .. } => {
                 reveal_opt(password)?;
                 reveal_opt(cluster_password)?;
@@ -369,10 +375,16 @@ pub enum Source {
         #[serde(default)]
         full_every: u32,
     },
-    /// Файловая база 1С.
+    /// Резервное копирование базы 1С.
     OneC {
-        /// Каталог информационной базы (где лежит 1Cv8.1CD).
+        /// Каталог информационной базы или `сервер[:порт]\имя`.
         ib_path: String,
+        /// Серверную базу выбирают явно, чтобы опечатка в пути не меняла цель.
+        #[serde(default)]
+        server_base: bool,
+        /// Управление доступом только на время выгрузки .dt.
+        #[serde(default)]
+        sessions: OneCSessions,
         /// Путь к 1cv8.exe. Если пусто — ищем последнюю установленную платформу.
         #[serde(default)]
         platform_exe: Option<String>,
@@ -856,6 +868,25 @@ pub enum OneCMode {
     DumpDt,
     /// Копирование файла 1Cv8.1CD.
     CopyFile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OneCSessions {
+    /// Запретить новые подключения до окончания выгрузки.
+    pub block: bool,
+    /// Принудительно завершить активные сеансы выбранной базы.
+    pub terminate: bool,
+    /// Временно запретить регламентные задания серверной базы.
+    pub deny_scheduled: bool,
+    /// Сколько секунд ждать освобождения базы после запрета входа и отключения.
+    pub wait_seconds: u32,
+}
+
+impl Default for OneCSessions {
+    fn default() -> Self {
+        Self { block: false, terminate: false, deny_scheduled: false, wait_seconds: 60 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

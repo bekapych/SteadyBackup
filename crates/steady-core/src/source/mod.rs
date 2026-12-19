@@ -83,14 +83,16 @@ pub fn prepare(
             state,
             staging,
         ),
-        Source::OneC { ib_path, platform_exe, user, password, mode, unlock_code, .. } => onec::prepare(
+        Source::OneC { ib_path, platform_exe, user, password, mode, unlock_code, server_base, sessions, .. } => onec::prepare(
             &onec::OneCParams {
                 ib_path,
                 platform_exe: platform_exe.as_deref(),
                 user: user.as_deref(),
                 password: reveal_opt(password.as_deref())?.as_deref(),
                 mode: *mode,
-                unlock_code: unlock_code.as_deref(),
+                unlock_code: reveal_opt(unlock_code.as_deref())?.as_deref(),
+                server_base: *server_base,
+                sessions,
                 timeout,
             },
             staging,

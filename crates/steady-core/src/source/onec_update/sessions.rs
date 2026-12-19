@@ -81,6 +81,87 @@ pub struct RacBase {
 }
 
 impl RacBase {
+    /// RAS слушает 1545; порт из /S принадлежит менеджеру кластера, а не RAS.
+    pub fn for_backup(platform: &Platform) -> Result<Self> {
+        let Target::Server { server, name } = &platform.target else {
+            bail!("RAC требует серверную базу")
+        };
+        let (host, port) = server.split_once(':').unwrap_or((server, "1541"));
+        if host.is_empty() || port.parse::<u16>().unwrap_or_default() == 0 {
+            bail!("неверный адрес менеджера кластера 1С")
+        }
+        let exe = platform.exe.with_file_name("rac.exe");
+        crate::acl::check_trusted_exe(&exe).context("1С: RAC")?;
+        // Используем права агента без передачи пароля ИБ или кластера в аргументах RAC.
+        let mut rac = Self {
+            exe,
+            server: format!("{host}:1545"),
+            cluster: String::new(),
+            infobase: String::new(),
+            ib_user: String::new(),
+            ib_password: String::new(),
+            cluster_user: String::new(),
+            cluster_password: String::new(),
+            timeout: platform.timeout,
+        };
+        rac.cluster = unique_id(
+            &rac.run(&["cluster", "list"], false, false)?,
+            "cluster",
+            "port",
+            port,
+        )?;
+        rac.infobase = unique_id(
+            &rac.run(&["infobase", "summary", "list"], true, false)?,
+            "infobase",
+            "name",
+            name,
+        )?;
+        Ok(rac)
+    }
+
+    pub fn scheduled_denied(&self) -> Result<bool> {
+        let info = self.run(&["infobase", "info"], true, true)?;
+        let records = parse_rac_records(&info);
+        let [record] = records.as_slice() else {
+            bail!("RAC: неоднозначный ответ об информационной базе")
+        };
+        if record.get("infobase") != Some(&self.infobase) {
+            bail!("RAC: идентификатор базы не совпал")
+        }
+        match record.get("scheduled-jobs-deny").map(String::as_str) {
+            Some("on") => Ok(true),
+            Some("off") => Ok(false),
+            _ => bail!("RAC: неизвестное состояние регламентных заданий"),
+        }
+    }
+
+    pub fn set_scheduled(&self, deny: bool) -> Result<()> {
+        let flag = if deny {
+            "--scheduled-jobs-deny=on"
+        } else {
+            "--scheduled-jobs-deny=off"
+        };
+        self.run(&["infobase", "update", flag], true, true)?;
+        if self.scheduled_denied()? != deny {
+            bail!("RAC: изменение запрета регламентных заданий не подтверждено")
+        }
+        Ok(())
+    }
+
+    pub fn disconnect_backup(&self) -> Result<()> {
+        let text = self.run(&["session", "list"], true, true)?;
+        let ids = rac_session_ids(&parse_rac_records(&text), &self.infobase);
+        for id in ids {
+            crate::process::check_cancel()?;
+            let id = uuid::Uuid::parse_str(&id).context("RAC: неверный идентификатор сеанса")?;
+            self.run(
+                &["session", "terminate", &format!("--session={id}")],
+                true,
+                false,
+            )?;
+        }
+        Ok(())
+    }
     pub fn discover(
         platform: &Platform,
         cluster_user: &str,
@@ -199,6 +280,23 @@ impl RacBase {
     }
 }
 
+fn unique_id(text: &str, key: &str, field: &str, value: &str) -> Result<String> {
+    let records = parse_rac_records(text);
+    let mut matches = records
+        .iter()
+        .filter(|r| r.get(field).is_some_and(|s| s == value));
+    let id = matches
+        .next()
+        .and_then(|r| r.get(key))
+        .context("RAC: кластер или база не найдены")?;
+    if matches.next().is_some() {
+        bail!("RAC: найдено несколько совпадений, отключение отменено")
+    }
+    Ok(uuid::Uuid::parse_str(id)
+        .context("RAC: некорректный идентификатор")?
+        .to_string())
+}
+
 /// Блокировка с исходными параметрами, сохранёнными JScript до изменения.
 pub struct ComLock;
 
@@ -208,8 +306,16 @@ fn lock_state_path(platform: &Platform) -> PathBuf {
 
 impl ComLock {
     pub fn acquire(platform: &Platform) -> Result<Self> {
+        Self::acquire_with(platform, "lock")
+    }
+
+    pub fn acquire_backup(platform: &Platform) -> Result<Self> {
+        Self::acquire_with(platform, "backup")
+    }
+
+    fn acquire_with(platform: &Platform, action: &str) -> Result<Self> {
         let result = (|| -> Result<()> {
-            let text = run_session_script(platform, "lock")?;
+            let text = run_session_script(platform, action)?;
             text.lines()
                 .find_map(|l| l.trim().strip_prefix("WAS "))
                 .map(|v| v.trim() == "1")
@@ -233,6 +339,7 @@ impl ComLock {
         if !lock_state_path(platform).is_file() {
             return error;
         }
+        let _guard = crate::process::enter_cancel(crate::process::CancelFlag::new());
         match run_session_script(platform, "restore") {
             Ok(text) if text.lines().any(|l| l.trim() == "RESTORED") => {
                 error.context("COM: после ошибки установки исходные параметры блокировки сеансов восстановлены")
@@ -257,20 +364,23 @@ impl ComLock {
 }
 
 pub fn ensure_no_other_com_sessions(platform: &Platform) -> Result<()> {
-    let text = run_session_script(platform, "sessions")?;
-    let n: usize = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("SESSIONS "))
-        .ok_or_else(|| anyhow!("COM: не удалось перечислить сеансы"))?
-        .trim()
-        .parse()
-        .context("COM: неверное число сеансов")?;
+    let n = session_count(platform)?;
     if n > 0 {
         bail!(
             "в базе остались чужие сеансы: {n}. Удалённые сеансы файловой базы по SMB не завершаются; .dt и обновление не начинались"
         );
     }
     Ok(())
+}
+
+pub fn session_count(platform: &Platform) -> Result<usize> {
+    let text = run_session_script(platform, "sessions")?;
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("SESSIONS "))
+        .context("COM: не удалось перечислить сеансы")?
+        .trim()
+        .parse()
+        .context("COM: неверное число сеансов")
 }
 
 fn run_session_script(platform: &Platform, action: &str) -> Result<String> {
@@ -385,10 +495,15 @@ var fso = new ActiveXObject("Scripting.FileSystemObject");
 var out = fso.CreateTextFile(env("STEADY_ONEC_OUT"), true, true);
 function say(s) { out.WriteLine(s); }
 function writeLockState(b) {
+  var backup = env("STEADY_ONEC_ACTION") == "backup";
+  if (backup && b.КодРазрешения != "" && b.КодРазрешения != env("STEADY_ONEC_UC")) {
+    throw new Error("Укажите действующий код разрешения базы. Блокировка не изменена.");
+  }
   var state = fso.CreateTextFile(env("STEADY_ONEC_STATE"), true, true);
   state.WriteLine("STEADY_LOCK_V1");
   state.WriteLine("WAS " + (b.Установлена ? "1" : "0"));
-  state.WriteLine("KEY " + encodeURIComponent(b.КодРазрешения));
+  if (backup) state.WriteLine("USE_UC " + (b.КодРазрешения == "" ? "0" : "1"));
+  else state.WriteLine("KEY " + encodeURIComponent(b.КодРазрешения));
   state.Close();
 }
 function readLockState() {
@@ -402,6 +517,8 @@ function readLockState() {
   for (var i = 1; i < lines.length; i++) {
     if (lines[i].indexOf("WAS ") == 0) was = lines[i].substring(4);
     if (lines[i].indexOf("KEY ") == 0) key = lines[i].substring(4);
+    if (lines[i] == "USE_UC 0") key = "";
+    if (lines[i] == "USE_UC 1") key = encodeURIComponent(env("STEADY_ONEC_UC"));
   }
   if ((was != "0" && was != "1") || key == null) throw new Error("повреждено состояние блокировки");
   return { was: was == "1", key: decodeURIComponent(key) };
@@ -415,6 +532,9 @@ function restoreLockFromState(c) {
   current.КодРазрешения = saved.key;
   current.Установлена = saved.was;
   c.УстановитьБлокировкуСеансов(current);
+  var check = c.ПолучитьБлокировкуСеансов();
+  if (!!check.Установлена != saved.was || check.КодРазрешения != saved.key)
+    throw new Error("Восстановление блокировки не подтверждено");
 }
 var cc;
 try { cc = new ActiveXObject(env("STEADY_ONEC_PROGID")); }
@@ -423,7 +543,7 @@ var code = 0;
 try {
   var c = cc.Connect(env("STEADY_ONEC_CONN"));
   var action = env("STEADY_ONEC_ACTION");
-  if (action == "lock") {
+  if (action == "lock" || action == "backup") {
     var b = c.ПолучитьБлокировкуСеансов();
     var empty = c.NewObject("БлокировкаСеансов");
     if (String(b.Начало) != String(empty.Начало) || String(b.Конец) != String(empty.Конец)) {
@@ -437,6 +557,9 @@ try {
       b.КодРазрешения = env("STEADY_ONEC_UC");
       b.Установлена = true;
       c.УстановитьБлокировкуСеансов(b);
+      var check = c.ПолучитьБлокировкуСеансов();
+      if (!check.Установлена || check.КодРазрешения != env("STEADY_ONEC_UC"))
+        throw new Error("Блокировка не подтверждена");
       say("LOCKED");
     } catch (lockError) {
       try { restoreLockFromState(c); }
@@ -461,7 +584,12 @@ try {
     throw new Error("неизвестное действие");
   }
   c = null;
-} catch (e) { say("ERROR " + e.message); code = 1; }
+} catch (e) {
+  var msg = String(e.message);
+  if (msg.indexOf("Укажите действующий код") != 0 && msg.indexOf("неподдерживаемое расписание") != 0)
+    msg = "Ошибка COM: проверьте доступ к базе, блокировку и права администратора 1С";
+  say("ERROR " + msg); code = 1;
+}
 out.Close();
 WScript.Quit(code);
 "#;
@@ -554,7 +682,8 @@ pub fn terminate_local_file_processes(platform: &Platform) -> Result<()> {
     .arg("-BasePath")
     .arg(&canonical_base)
     .arg("-ProcessIds");
-    stop.args(ids);
+    stop.arg(ids.join(","));
+    crate::process::check_cancel()?;
     let out = crate::process::run(stop, platform.timeout, "1С: завершение локальных сеансов")?;
     if !out.status.success() {
         bail!(
@@ -595,23 +724,27 @@ fn parse_process_list(text: &str) -> Result<Vec<ProcessInfo>> {
 const LIST_PROCESSES_PS: &str = r#"param([Parameter(Mandatory=$true)][string]$BasePath)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$null = [IO.Path]::GetFullPath($BasePath)
 @(Get-CimInstance Win32_Process -Filter "Name='1cv8.exe' OR Name='1cv8c.exe'" |
   Select-Object ProcessId, CommandLine) | ConvertTo-Json -Compress
 "#;
 
-const STOP_PROCESSES_PS: &str = r#"param([Parameter(Mandatory=$true)][string]$BasePath, [int[]]$ProcessIds)
+const STOP_PROCESSES_PS: &str = r#"param([Parameter(Mandatory=$true)][string]$BasePath, [string]$ProcessIds)
 $ErrorActionPreference = 'Stop'
+function Normalize-Base([string]$Path) {
+  if ($Path.StartsWith('\\?\UNC\')) { $Path = '\\' + $Path.Substring(8) }
+  elseif ($Path.StartsWith('\\?\')) { $Path = $Path.Substring(4) }
+  return [IO.Path]::GetFullPath($Path).TrimEnd('\')
+}
 function Test-Base([string]$CommandLine, [string]$Base) {
   if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
   $m = [regex]::Match($CommandLine, '(?i)(?:^|\s)/F\s*(?:"(?<q>[^"]+)"|(?<p>\S+))')
   if (-not $m.Success) { return $false }
   $value = $(if ($m.Groups['q'].Success) { $m.Groups['q'].Value } else { $m.Groups['p'].Value })
-  try { $full = [IO.Path]::GetFullPath($value).TrimEnd('\') }
+  try { $full = Normalize-Base $value }
   catch { return $false }
-  return $full -ieq ([IO.Path]::GetFullPath($Base).TrimEnd('\'))
+  return $full -ieq (Normalize-Base $Base)
 }
-foreach ($id in $ProcessIds) {
+foreach ($id in [int[]]($ProcessIds -split ',')) {
   $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
   if ($null -eq $p) { continue }
   if ($p.Name -ne '1cv8.exe' -and $p.Name -ne '1cv8c.exe') { continue }
@@ -717,6 +850,21 @@ mod tests {
     use super::{rac_address, SESSIONS_JS};
 
     #[test]
+    fn backup_refuses_ambiguous_cluster_or_database() {
+        let line = "cluster : 81eec287-e762-4265-bf9e-6da302180413\nport : 1541\n";
+        assert!(super::unique_id(line, "cluster", "port", "1541").is_ok());
+        assert!(super::unique_id(line, "cluster", "port", "2541").is_err());
+        assert!(super::unique_id(&line.repeat(2), "cluster", "port", "1541").is_err());
+        assert!(super::unique_id(
+            "infobase : invalid\nname : demo",
+            "infobase",
+            "name",
+            "demo"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn rac_address_uses_agent_port_for_standard_cluster_manager_address() {
         assert_eq!(rac_address("server:1541"), "server:1540");
         assert_eq!(rac_address("server"), "server");
@@ -738,8 +886,13 @@ mod tests {
     #[test]
     fn lock_script_saves_closed_state_before_change_and_restores_original_key() {
         let save = SESSIONS_JS.find("writeLockState(b);").expect("state save");
-        let change = SESSIONS_JS.find("b.Установлена = true;").expect("lock change");
-        assert!(save < change, "исходное состояние должно сохраняться до изменения");
+        let change = SESSIONS_JS
+            .find("b.Установлена = true;")
+            .expect("lock change");
+        assert!(
+            save < change,
+            "исходное состояние должно сохраняться до изменения"
+        );
         assert!(SESSIONS_JS.contains("state.Close();"));
         assert!(SESSIONS_JS.contains("encodeURIComponent(b.КодРазрешения)"));
         assert!(SESSIONS_JS.contains("b.КодРазрешения = env(\"STEADY_ONEC_UC\");"));

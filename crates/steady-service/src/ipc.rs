@@ -385,7 +385,7 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
     Ok(match req {
         Request::Status => {
             let (running, queue) = engine.snapshot();
-            json!({ "version": env!("CARGO_PKG_VERSION"), "running": running, "queue": queue, "admin": admin,
+            json!({ "version": env!("CARGO_PKG_VERSION"), "running": running, "queue": queue, "admin": admin, "onec_sessions": true,
                     "update": engine.updater.brief() })
         }
         Request::ListJobs => {
@@ -416,7 +416,14 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
             json!(items)
         }
         Request::GetJob { job_id } => {
-            let job = engine.store.load_jobs()?.into_iter().find(|j| j.id == job_id).context("задание не найдено")?;
+            let mut job = engine.store.load_jobs()?.into_iter().find(|j| j.id == job_id).context("задание не найдено")?;
+            if let steady_core::Source::OneC { password, unlock_code, .. } = &mut job.source {
+                for field in [password, unlock_code] {
+                    if field.as_ref().is_some_and(|s| !s.is_empty()) {
+                        *field = Some("dpapi:stored".into());
+                    }
+                }
+            }
             serde_json::to_value(job)?
         }
         Request::SaveJob { job } => {
@@ -438,6 +445,17 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
                 }
             }
             let previous = existing.into_iter().find(|j| j.id == job.id);
+            if let steady_core::Source::OneC { password, unlock_code, sessions, mode, server_base, .. } = &mut job.source {
+                sessions.validate(*mode, *server_base)?;
+                for (field, is_code) in [(password, false), (unlock_code, true)] {
+                    if field.as_deref() == Some("dpapi:stored") {
+                        let Some(steady_core::Source::OneC { password, unlock_code, .. }) = previous.as_ref().map(|j| &j.source) else {
+                            bail!("1С: введите учётные данные повторно");
+                        };
+                        *field = if is_code { unlock_code } else { password }.clone();
+                    }
+                }
+            }
             job.protect_secrets()?;
             engine.store.save_job(&job)?;
             engine.on_job_saved(previous.as_ref(), &job, chrono::Local::now().naive_local());
@@ -1027,6 +1045,37 @@ fn source_kind(j: &Job) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn one_c_settings_round_trip_without_exposing_credentials() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("steady-1c-{}", Uuid::new_v4()));
+        let engine = Engine::new(dir.clone(), None, true);
+        let id = Uuid::new_v4();
+        let job = json!({
+            "id":id,"name":"Тест","enabled":false,"destinations":[],
+            "source":{"type":"one_c","server_base":true,"ib_path":"demo.invalid\\test",
+                "password":Uuid::new_v4(),"unlock_code":Uuid::new_v4(),
+                "sessions":{"block":true,"terminate":true,"deny_scheduled":true}}
+        });
+        let save = |job: Value| dispatch(&engine, json!({"cmd":"save_job","job":job}), true);
+        save(job)?;
+        let read = json!({"cmd":"get_job","job_id":id});
+        assert!(dispatch(&engine, read.clone(), false).is_err());
+        let edited = dispatch(&engine, read, true)?;
+        let old = serde_json::to_value(engine.store.load_jobs()?)?;
+        for field in ["password", "unlock_code"] {
+            assert_eq!(edited["source"][field], "dpapi:stored");
+            let stored = old[0]["source"][field].as_str().unwrap_or_default();
+            assert!(stored.starts_with("dpapi:") && stored != "dpapi:stored");
+        }
+        assert_eq!(edited["source"]["sessions"]["wait_seconds"], 60);
+        assert_eq!(edited["source"]["sessions"]["terminate"], true);
+        save(edited)?;
+        assert!(old == serde_json::to_value(engine.store.load_jobs()?)?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn numeric_request_id_is_not_a_storage_id() {
