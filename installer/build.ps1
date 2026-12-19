@@ -1,10 +1,10 @@
-# Build SteadyBackup-<version>.msi from a payload folder (steady.exe, steady-gui.exe, Qt DLLs, 7z).
+# Build SteadyBackup-<version>.msi from a payload folder (steady.exe, steady-gui.exe, 7z).
 # WiX 3.14 (candle/light/heat). Do not use WiX 7: it requires a paid OSMF EULA.
-# Normally called by tools\build.ps1, which assembles the payload in dist\payload.
+# Normally called by tools\build.ps1, which assembles the payload in target\msi-gpui.
 param(
     [string]$WixBin = (Join-Path $env:TEMP 'wix314'),
-    [string]$Source = (Join-Path $PSScriptRoot '..\dist\payload'),
-    [string]$Out = (Join-Path $PSScriptRoot '..\dist\SteadyBackup-0.2.3.msi'),
+    [string]$Source = (Join-Path $PSScriptRoot '..\target\msi-gpui'),
+    [string]$Out = (Join-Path $PSScriptRoot '..\dist\gpui\SteadyBackup-0.3.0.msi'),
     [string]$Icon = (Join-Path $PSScriptRoot '..\gui\res\steady.ico')
 )
 $ErrorActionPreference = 'Stop'

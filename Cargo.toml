@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/steady-core", "crates/steady-service"]
+members = ["crates/steady-core", "crates/steady-service", "crates/steady-gui"]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -25,3 +25,11 @@ regex = "1"
 # Распаковка обновлений 1С: старые архивы сжаты deflate/deflate64.
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
 native-tls = "0.2"
+gpui = "0.2.2"
+gpui-component = "0.5.1"
+gpui-component-assets = "0.5"
+argon2 = "0.5"
+rand_core = { version = "0.6", features = ["getrandom"] }
+windows-sys = "0.61"
+tokio = "1"
+raw-window-handle = "0.6"

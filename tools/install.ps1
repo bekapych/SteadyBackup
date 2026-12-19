@@ -21,9 +21,9 @@ try {
         Copy-Item "$sz\7z.exe", "$sz\7z.dll" $dir -Force
     }
 
-    $gui = Join-Path $Root 'dist\gui'
+    $gui = Join-Path $Root 'target\release'
     if (Test-Path "$gui\steady-gui.exe") {
-        Copy-Item "$gui\*" $dir -Recurse -Force
+        Copy-Item "$gui\steady-gui.exe" $dir -Force
         $guiExe = Join-Path $dir 'steady-gui.exe'
         Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'SteadyBackup' -Value "`"$guiExe`" --tray"
         $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\SteadyBackup.lnk'
