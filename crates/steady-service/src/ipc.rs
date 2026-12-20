@@ -1197,6 +1197,23 @@ mod tests {
     }
 
     #[test]
+    fn telegram_build_credentials_are_optional_in_requests() -> Result<()> {
+        let req: Request = serde_json::from_value(json!({"cmd":"telegram_qr_start"}))?;
+        assert!(matches!(req, Request::TelegramQrStart { .. }));
+        let hash = Uuid::new_v4().simple().to_string();
+        let app = telegram_app(Some("123"), Some(&hash));
+        assert!(app == Some((123, hash.as_str())));
+        assert!(telegram_app(Some("0"), Some(&hash)).is_none());
+        assert!(telegram_app(Some("123"), Some("invalid")).is_none());
+        assert!(telegram_app(None, None).is_none());
+        assert!(telegram_keys(None, None, app)? == (123, hash.as_str()));
+        assert!(telegram_keys(None, None, None).is_err());
+        assert!(telegram_keys(Some(22), None, app).is_err());
+        assert!(telegram_keys(Some(22), Some(&hash), app)? == (22, hash.as_str()));
+        Ok(())
+    }
+
+    #[test]
     fn telegram_qr_admin_only_and_no_phone() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("steady-qr-{}", Uuid::new_v4()));
         let engine = Engine::new(dir, None, true);
