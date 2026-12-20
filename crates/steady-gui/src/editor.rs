@@ -285,6 +285,7 @@ impl Client {
             if path == "/target" && data["type"] == "telegram" {
                 let pending = !data["flow"].is_null();
                 if matches!(k, "flow" | "two_factor" | "account")
+                    || (matches!(k, "api_id" | "api_hash") && self.data.status["telegram_app"] == true)
                     || (matches!(k, "api_id" | "api_hash" | "phone" | "channel") && pending)
                     || (k == "login_code" && (!pending || data["two_factor"] == true))
                     || (k == "cloud_password" && data["two_factor"] != true)
@@ -641,6 +642,13 @@ impl Client {
             "email" | "telegram" => json!({"cmd":"test_notify","channel":cmd,"settings":v}),
             "telegram_chats" => json!({"cmd":cmd,"bot_token":v["telegram"]["bot_token"]}),
             "test_storage" => json!({"cmd":cmd,"storage":Form::Storage.save(v)["storage"]}),
+            "telegram_qr_start" | "telegram_start" if self.data.status["telegram_app"] == true => {
+                let mut request=json!({"cmd":cmd,"channel":v["target"]["channel"]});
+                if cmd=="telegram_start" {
+                    request["phone"]=v["target"]["phone"].clone();
+                }
+                request
+            }
             "telegram_qr_start" => {
                 let t = &v["target"];
                 json!({"cmd":cmd,"api_id":t["api_id"],"api_hash":t["api_hash"],"channel":t["channel"]})
@@ -746,7 +754,12 @@ impl Client {
             } else {
                 "Аккаунт подключён. Для замены выполните вход повторно."
             };
-            fields=fields.child(format!("{status} Для QR нужны API ID и API Hash. Телефон нужен только для входа по коду. Для архива 7-Zip задайте пароль в задании."));
+            let hint = if self.data.status["telegram_app"] == true {
+                "Нажмите «Войти по QR». Телефон нужен только для входа по коду."
+            } else {
+                "В этой сборке укажите API ID и API Hash. Телефон нужен только для входа по коду."
+            };
+            fields=fields.child(format!("{status} {hint} Для архива 7-Zip задайте пароль в задании."));
         }
         v_flex().flex_1().min_h_0().gap_3().child(actions).child(
             div()

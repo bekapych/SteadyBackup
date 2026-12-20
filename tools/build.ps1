@@ -71,6 +71,17 @@ $cargo = Find-Tool 'cargo.exe' @((Join-Path $env:USERPROFILE '.cargo\bin\cargo.e
 if (-not $cargo) { Fail 'cargo.exe not found (Rust toolchain)' }
 
 # ---- 1. service ---------------------------------------------------------------------------
+if ($env:STEADY_TELEGRAM_API_ID -or $env:STEADY_TELEGRAM_API_HASH) {
+    $api = 0
+    if (![int]::TryParse($env:STEADY_TELEGRAM_API_ID, [ref]$api) -or $api -le 0 -or
+        $env:STEADY_TELEGRAM_API_ID -notmatch '\A[0-9]+\z' -or
+        $env:STEADY_TELEGRAM_API_HASH -notmatch '\A[0-9a-fA-F]{32}\z') {
+        Fail 'Invalid Telegram application settings. Set both STEADY_TELEGRAM_API_ID and STEADY_TELEGRAM_API_HASH.'
+    }
+    Note 'Telegram: using build-time application credentials'
+} else {
+    Note 'Telegram: manual API settings (no build-time credentials)'
+}
 if ((Step 'rust-build' $cargo 'build --release') -ne 0) { Fail 'cargo build --release' }
 if ($SkipTests) {
     Note 'rust-test      skipped (-SkipTests)'

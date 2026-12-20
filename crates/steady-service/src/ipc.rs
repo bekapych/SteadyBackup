@@ -74,8 +74,8 @@ enum Request {
     TestNotify { channel: String, settings: steady_core::notify::NotifySettings },
     /// Чаты, недавно писавшие боту (для выбора chat_id).
     TelegramChats { bot_token: String },
-    TelegramStart { api_id:i32, api_hash:String, phone:String, #[serde(default)] channel:String },
-    TelegramQrStart { api_id:i32, api_hash:String, #[serde(default)] channel:String },
+    TelegramStart { api_id:Option<i32>, api_hash:Option<String>, phone:String, #[serde(default)] channel:String },
+    TelegramQrStart { api_id:Option<i32>, api_hash:Option<String>, #[serde(default)] channel:String },
     TelegramQrPoll { flow:Uuid },
     TelegramCancel { flow:Uuid },
     TelegramFinish { flow:Uuid, value:String },
@@ -409,11 +409,14 @@ fn dispatch_in(engine: &Arc<Engine>, raw: Value, admin: bool, desktop: u32) -> R
     }
     Ok(match req {
         Request::TelegramStart {api_id,api_hash,phone,channel} => {
-            let flow=steady_core::destination::telegram::start(api_id,&api_hash,&phone,&channel,desktop)?;
+            let (api,hash)=telegram_keys(api_id,api_hash.as_deref(),built_in_telegram())?;
+            let flow=steady_core::destination::telegram::start(api,hash,&phone,&channel,desktop)?;
             json!({"flow":flow})
         }
-        Request::TelegramQrStart {api_id,api_hash,channel} =>
-            steady_core::destination::telegram::qr_start(api_id,&api_hash,&channel,desktop)?,
+        Request::TelegramQrStart {api_id,api_hash,channel} => {
+            let (api,hash)=telegram_keys(api_id,api_hash.as_deref(),built_in_telegram())?;
+            steady_core::destination::telegram::qr_start(api,hash,&channel,desktop)?
+        }
         Request::TelegramQrPoll {flow} =>
             steady_core::destination::telegram::qr_poll(&engine.data_dir,flow,desktop)?,
         Request::TelegramCancel {flow} => {
@@ -433,7 +436,7 @@ fn dispatch_in(engine: &Arc<Engine>, raw: Value, admin: bool, desktop: u32) -> R
         Request::Status => {
             let (running, queue) = engine.snapshot();
             json!({ "version": env!("CARGO_PKG_VERSION"), "running": running, "queue": queue, "admin": admin, "onec_sessions": true,
-                    "update": engine.updater.brief() })
+                    "telegram_app": built_in_telegram().is_some(), "update": engine.updater.brief() })
         }
         Request::ListJobs => {
             let jobs = engine.store.load_jobs()?;
@@ -1089,6 +1092,26 @@ fn merge_stored(
         }
     }
     s
+}
+
+fn telegram_app<'a>(id: Option<&str>, hash: Option<&'a str>) -> Option<(i32, &'a str)> {
+    let api = id?.parse::<i32>().ok()?;
+    let hash = hash?;
+    (api > 0 && hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((api, hash))
+}
+
+fn built_in_telegram() -> Option<(i32, &'static str)> {
+    telegram_app(option_env!("STEADY_TELEGRAM_API_ID"), option_env!("STEADY_TELEGRAM_API_HASH"))
+}
+
+// Прежние клиенты передают собственную пару. Не смешиваем её с реквизитами сборки.
+fn telegram_keys<'a>(id: Option<i32>, hash: Option<&'a str>, app: Option<(i32, &'a str)>) -> Result<(i32, &'a str)> {
+    match (id, hash) {
+        (None, None) => app.context("Telegram: в этой сборке не настроено приложение"),
+        (Some(id), Some(hash)) => Ok((id, hash)),
+        _ => bail!("Telegram: укажите API ID и API Hash вместе"),
+    }
 }
 
 fn telegram_target(engine:&Engine,id:&str)->Result<(Uuid,String)>{
