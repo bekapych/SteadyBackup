@@ -512,7 +512,7 @@ impl Client {
 
     fn message(&self, cx: &Context<Self>) -> Div {
         let mut row = h_flex().gap_2().flex_shrink_0();
-        if self.busy {
+        if self.busy && !self.editor.as_ref().is_some_and(|e| e.qr.is_some()) {
             return row.child("Выполняется…");
         }
         if !self.notice.is_empty() {

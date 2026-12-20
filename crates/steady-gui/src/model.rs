@@ -249,6 +249,7 @@ mod tests {
         let mut v = Form::Storage.edit(json!({"name":"TG","target":{"type":"telegram"}}));
         v["target"]["api_hash"] = json!("temporary");
         v["target"]["login_code"] = json!("temporary");
+        v["target"]["flow"] = json!("temporary");
         let q = Form::Storage.save(v);
         assert_eq!(
             q["storage"]["target"],

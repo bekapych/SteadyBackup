@@ -9,7 +9,7 @@ use grammers_client::{
     tl, Client,
 };
 use login::Connection;
-pub use login::{finish, start};
+pub use login::{cancel_login, finish, qr_poll, qr_start, start};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

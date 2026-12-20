@@ -4,9 +4,57 @@ use std::collections::HashMap;
 use views::{button, panel};
 
 pub struct Editor {
+    pub qr: Option<Value>,
     pub form: Form,
     pub draft: Value,
     pub fields: HashMap<String, Entity<InputState>>,
+}
+impl Editor {
+    pub fn cancel_login(&mut self) {
+        if self.draft["target"]["type"] == "telegram" && self.draft["target"]["flow"].is_string() {
+            let flow = self.draft["target"]["flow"].take();
+            self.qr = None;
+            std::thread::spawn(move || {
+                let _ = ipc::call(json!({"cmd":"telegram_cancel","flow":flow}));
+            });
+        }
+    }
+}
+fn qr_panel(rows: &Value, cx: &Context<Client>) -> Div {
+    let rows = list(rows).to_owned();
+    let cell = px((260.0 / (rows.len() + 8) as f32).floor());
+    let side = cell * (rows.len() + 8) as f32;
+    let code = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            window.paint_quad(gpui::fill(bounds, white()));
+            for (y, row) in rows.iter().enumerate() {
+                for (x, b) in text(row).bytes().enumerate() {
+                    if b == b'1' {
+                        let origin =
+                            bounds.origin + point(cell * (x + 4) as f32, cell * (y + 4) as f32);
+                        window
+                            .paint_quad(gpui::fill(Bounds::new(origin, size(cell, cell)), black()));
+                    }
+                }
+            }
+        },
+    )
+    .size(side)
+    .flex_shrink_0();
+    v_flex().flex_1().min_h_0().child(div().id("qr-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+        panel(cx).items_center().gap_3()
+        .child("Вход в Telegram по QR-коду")
+        .child("На телефоне откройте Telegram → Настройки → Устройства → Подключить устройство.")
+        .child(code)
+        .child("Отсканируйте код и подтвердите вход. Код обновляется автоматически.")
+        .child(button(cx,"qr-cancel","Отменить вход",false,|s,_,_|{
+            if let Some(e)=&mut s.editor{
+                e.cancel_login();
+            }
+            s.notice.clear();
+        }))
+    ))
 }
 fn secret(k: &str) -> bool {
     k.ends_with("password")
@@ -274,7 +322,7 @@ impl Client {
                 ("channel", "/target") => {
                     "ID своего приватного канала (пусто — создать SteadyBackup)"
                 }
-                ("phone", "/target") => "Телефон с кодом страны (+…) ",
+                ("phone", "/target") => "Телефон с кодом страны (+…), для QR не нужен",
                 ("login_code", "/target") => "Код из Telegram",
                 ("cloud_password", "/target") => "Облачный пароль Telegram (2FA)",
                 ("type", _) => "Тип",
@@ -593,6 +641,10 @@ impl Client {
             "email" | "telegram" => json!({"cmd":"test_notify","channel":cmd,"settings":v}),
             "telegram_chats" => json!({"cmd":cmd,"bot_token":v["telegram"]["bot_token"]}),
             "test_storage" => json!({"cmd":cmd,"storage":Form::Storage.save(v)["storage"]}),
+            "telegram_qr_start" => {
+                let t = &v["target"];
+                json!({"cmd":cmd,"api_id":t["api_id"],"api_hash":t["api_hash"],"channel":t["channel"]})
+            }
             "telegram_start" => {
                 let t = &v["target"];
                 json!({"cmd":cmd,"api_id":t["api_id"],"api_hash":t["api_hash"],"phone":t["phone"],"channel":t["channel"]})
@@ -611,6 +663,9 @@ impl Client {
     }
     pub fn render_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(e) = &self.editor else { return div() };
+        if let Some(rows) = &e.qr {
+            return qr_panel(rows, cx);
+        }
         let data = e.draft.clone();
         let mut actions = h_flex()
             .gap_2()
@@ -619,6 +674,9 @@ impl Client {
                 s.send_editor("save", c)
             }))
             .child(button(cx, "discard", "Отмена", false, |s, _, _| {
+                if let Some(e) = &mut s.editor {
+                    e.cancel_login();
+                }
                 s.editor = None;
                 s.notice.clear()
             }));
@@ -638,6 +696,7 @@ impl Client {
                 extra.push(("test_storage", "Проверить"));
                 if data["target"]["type"] == "telegram" {
                     if data["target"]["flow"].is_null() {
+                        extra.push(("telegram_qr_start", "Войти по QR"));
                         extra.push(("telegram_start", "Получить код"))
                     } else {
                         extra.push(("telegram_finish", "Подтвердить вход"));
@@ -647,6 +706,9 @@ impl Client {
                             "Начать заново",
                             false,
                             |s, _, cx| {
+                                if let Some(e) = &mut s.editor {
+                                    e.cancel_login();
+                                }
                                 mutate(s, cx, |v| {
                                     let t = &mut v["target"];
                                     t["flow"] = Value::Null;
@@ -684,7 +746,7 @@ impl Client {
             } else {
                 "Аккаунт подключён. Для замены выполните вход повторно."
             };
-            fields=fields.child(format!("{status} В задании выберите это хранилище и задайте пароль архива 7-Zip. Размер тома — до 1900 МиБ."));
+            fields=fields.child(format!("{status} Для QR нужны API ID и API Hash. Телефон нужен только для входа по коду. Для архива 7-Zip задайте пароль в задании."));
         }
         v_flex().flex_1().min_h_0().gap_3().child(actions).child(
             div()

@@ -75,6 +75,9 @@ enum Request {
     /// Чаты, недавно писавшие боту (для выбора chat_id).
     TelegramChats { bot_token: String },
     TelegramStart { api_id:i32, api_hash:String, phone:String, #[serde(default)] channel:String },
+    TelegramQrStart { api_id:i32, api_hash:String, #[serde(default)] channel:String },
+    TelegramQrPoll { flow:Uuid },
+    TelegramCancel { flow:Uuid },
     TelegramFinish { flow:Uuid, value:String },
     TelegramList { id:String },
     TelegramDownload { id:String, batch:Uuid },
@@ -406,10 +409,18 @@ fn dispatch_in(engine: &Arc<Engine>, raw: Value, admin: bool, desktop: u32) -> R
     }
     Ok(match req {
         Request::TelegramStart {api_id,api_hash,phone,channel} => {
-            let flow=steady_core::destination::telegram::start(api_id,&api_hash,&phone,&channel)?;
+            let flow=steady_core::destination::telegram::start(api_id,&api_hash,&phone,&channel,desktop)?;
             json!({"flow":flow})
         }
-        Request::TelegramFinish {flow,value} => steady_core::destination::telegram::finish(&engine.data_dir,flow,&value)?,
+        Request::TelegramQrStart {api_id,api_hash,channel} =>
+            steady_core::destination::telegram::qr_start(api_id,&api_hash,&channel,desktop)?,
+        Request::TelegramQrPoll {flow} =>
+            steady_core::destination::telegram::qr_poll(&engine.data_dir,flow,desktop)?,
+        Request::TelegramCancel {flow} => {
+            steady_core::destination::telegram::cancel_login(flow,desktop)?;
+            Value::Null
+        }
+        Request::TelegramFinish {flow,value} => steady_core::destination::telegram::finish(&engine.data_dir,flow,&value,desktop)?,
         Request::TelegramList {id} => {
             let (account,folder)=telegram_target(engine,&id)?;
             json!({"id":id,"items":steady_core::destination::telegram::backups(&engine.data_dir,account,&folder)?})
@@ -1191,11 +1202,13 @@ mod tests {
         let engine = Engine::new(dir, None, true);
         let start = json!({"cmd":"telegram_qr_start","api_id":0,"api_hash":"invalid"});
         let poll = json!({"cmd":"telegram_qr_poll","flow":Uuid::new_v4()});
-        for req in [&start,&poll] {
+        let cancel=json!({"cmd":"telegram_cancel","flow":Uuid::new_v4()});
+        for req in [&start,&poll,&cancel] {
             assert!(dispatch(&engine,req.clone(),false).unwrap_err().to_string().contains("администраторам"));
         }
         assert!(dispatch(&engine,start,true).unwrap_err().to_string().contains("API ID"));
         assert!(dispatch(&engine,poll,true).unwrap_err().to_string().contains("QR"));
+        assert!(dispatch(&engine,cancel,true)?.is_null());
         Ok(())
     }
 

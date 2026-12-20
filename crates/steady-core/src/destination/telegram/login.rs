@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use grammers_client::session::updates::UpdatesLike;
 use grammers_client::{
     client::{LoginToken, PasswordToken, SignInError},
     peer::Peer,
@@ -15,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
+mod qr;
+pub use qr::{qr_poll, qr_start};
 
 #[derive(Serialize, Deserialize)]
 struct Account {
@@ -36,19 +40,29 @@ pub(super) struct Connection {
 }
 impl Connection {
     fn new(api: i32, data: SessionData) -> Result<Self> {
+        Ok(Self::with_updates(api, data)?.0)
+    }
+    fn with_updates(api: i32, data: SessionData) -> Result<(Self, Receiver<UpdatesLike>)> {
         let runtime = crate::util::runtime()?;
         let session = Arc::new(MemorySession::from(data));
-        let client = {
+        let (client, updates) = {
             let _guard = runtime.enter();
-            let SenderPool { runner, handle, .. } = SenderPool::new(session.clone(), api);
+            let SenderPool {
+                runner,
+                handle,
+                updates,
+            } = SenderPool::new(session.clone(), api);
             runtime.spawn(runner.run());
-            Client::new(handle)
+            (Client::new(handle), updates)
         };
-        Ok(Self {
-            client,
-            session,
-            runtime,
-        })
+        Ok((
+            Self {
+                client,
+                session,
+                runtime,
+            },
+            updates,
+        ))
     }
     pub fn run<T>(&self, timeout: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
         self.runtime.block_on(async{
@@ -114,10 +128,12 @@ impl Connection {
 }
 
 enum Step {
+    Qr(qr::Waiting),
     Code(LoginToken),
     Password(PasswordToken),
 }
 struct Pending {
+    desktop: u32,
     id: Uuid,
     started: Instant,
     api: i32,
@@ -128,16 +144,23 @@ struct Pending {
 // Единственный активный мастер входа. Одноразовые коды и пароль не сохраняются.
 static FLOW: Mutex<Option<Pending>> = Mutex::new(None);
 
-pub fn start(api: i32, hash: &str, phone: &str, existing: &str) -> Result<Uuid> {
+pub fn cancel_login(id: Uuid, desktop: u32) -> Result<()> {
+    let mut slot = FLOW
+        .lock()
+        .map_err(|_| anyhow!("Telegram: вход недоступен"))?;
+    if slot
+        .as_ref()
+        .is_some_and(|p| p.id == id && p.desktop == desktop)
+    {
+        *slot = None;
+    }
+    Ok(())
+}
+
+fn parameters(api: i32, hash: &str, existing: &str) -> Result<Option<i64>> {
     ensure!(
         api > 0 && hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "Telegram: укажите API ID и API Hash с my.telegram.org"
-    );
-    ensure!(
-        phone.starts_with('+')
-            && (7..=16).contains(&phone.len())
-            && phone[1..].bytes().all(|b| b.is_ascii_digit()),
-        "Telegram: укажите номер с + и кодом страны"
     );
     let channel = if existing.trim().is_empty() {
         None
@@ -153,6 +176,17 @@ pub fn start(api: i32, hash: &str, phone: &str, existing: &str) -> Result<Uuid> 
                 .context("Telegram: неверный номер канала")?,
         )
     };
+    Ok(channel)
+}
+
+pub fn start(api: i32, hash: &str, phone: &str, existing: &str, desktop: u32) -> Result<Uuid> {
+    let channel = parameters(api, hash, existing)?;
+    ensure!(
+        phone.starts_with('+')
+            && (7..=16).contains(&phone.len())
+            && phone[1..].bytes().all(|b| b.is_ascii_digit()),
+        "Telegram: укажите номер с + и кодом страны"
+    );
     let connection = Connection::new(api, SessionData::default())?;
     let token=connection.run(Duration::from_secs(60),async{
         connection.client.request_login_code(phone,hash).await.map_err(|_|anyhow!("Telegram: не удалось запросить код. Проверьте номер, API и ограничения Telegram"))
@@ -161,6 +195,7 @@ pub fn start(api: i32, hash: &str, phone: &str, existing: &str) -> Result<Uuid> 
     *FLOW
         .lock()
         .map_err(|_| anyhow!("Telegram: вход недоступен"))? = Some(Pending {
+        desktop,
         id,
         api,
         started: Instant::now(),
@@ -222,12 +257,13 @@ async fn channel(client: &Client, existing: Option<i64>) -> Result<i64> {
         .context("Telegram: канал не создан")
 }
 
-pub fn finish(dir: &Path, id: Uuid, value: &str) -> Result<serde_json::Value> {
+pub fn finish(dir: &Path, id: Uuid, value: &str, desktop: u32) -> Result<serde_json::Value> {
     let mut slot = FLOW
         .lock()
         .map_err(|_| anyhow!("Telegram: вход недоступен"))?;
     ensure!(
-        slot.as_ref().is_some_and(|p| p.id == id),
+        slot.as_ref()
+            .is_some_and(|p| p.id == id && p.desktop == desktop && !matches!(p.step, Step::Qr(_))),
         "Telegram: запросите новый код"
     );
     let mut p = slot.take().context("Telegram: запросите код")?;
@@ -238,6 +274,7 @@ pub fn finish(dir: &Path, id: Uuid, value: &str) -> Result<serde_json::Value> {
     let conn = &p.connection;
     let result = conn.run(Duration::from_secs(60), async {
         Ok(match p.step {
+            Step::Qr(_) => bail!("Telegram: ожидается сканирование QR-кода"),
             Step::Code(ref token) => conn.client.sign_in(token, value.trim()).await,
             Step::Password(token) => conn.client.check_password(token, value.as_bytes()).await,
         })
@@ -251,7 +288,16 @@ pub fn finish(dir: &Path, id: Uuid, value: &str) -> Result<serde_json::Value> {
         Err(_) => bail!("Telegram: вход отклонён. Запросите новый код"),
         Ok(_) => {}
     }
-    let channel = conn.run(Duration::from_secs(60), channel(&conn.client, p.channel))?;
+    save(dir, conn, p.channel, p.api)
+}
+
+fn save(
+    dir: &Path,
+    conn: &Connection,
+    existing: Option<i64>,
+    api: i32,
+) -> Result<serde_json::Value> {
+    let channel = conn.run(Duration::from_secs(60), channel(&conn.client, existing))?;
     let dc = conn.session.home_dc_id()?;
     let key = conn
         .session
@@ -259,7 +305,7 @@ pub fn finish(dir: &Path, id: Uuid, value: &str) -> Result<serde_json::Value> {
         .and_then(|d| d.auth_key)
         .context("Telegram: сессия недоступна")?;
     let account = Account {
-        api: p.api,
+        api,
         channel,
         dc,
         key: STANDARD.encode(key),

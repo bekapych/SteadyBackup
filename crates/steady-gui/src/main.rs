@@ -216,6 +216,9 @@ impl Client {
         self.page = page;
         self.telegram = None;
         self.table.selected = None;
+        if let Some(e) = &mut self.editor {
+            e.cancel_login();
+        }
         self.editor = None;
         self.confirm = None;
         self.notice.clear();
@@ -286,6 +289,22 @@ impl Client {
         })
         .detach();
     }
+    fn wait_qr(&self, flow: Value, cx: &mut Context<Self>) {
+        let epoch = self.epoch;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = weak.update(cx, |s, cx| {
+                if s.epoch == epoch
+                    && s.editor
+                        .as_ref()
+                        .is_some_and(|e| e.qr.is_some() && e.draft["target"]["flow"] == flow)
+                {
+                    s.request(json!({"cmd":"telegram_qr_poll","flow":flow}), cx);
+                }
+            });
+        })
+        .detach();
+    }
     fn request(&mut self, q: Value, cx: &mut Context<Self>) {
         if self.busy || self.locked {
             return;
@@ -302,13 +321,33 @@ impl Client {
                 if s.epoch!=epoch{return}
                 s.busy=false;
                 match result{
-                    Err(e)=>s.notice=e.to_string(),
+                    Err(e)=>{
+                        if cmd=="telegram_qr_poll" {
+                            if let Some(editor)=&mut s.editor{
+                                editor.qr=None;
+                                editor.draft["target"]["flow"]=Value::Null;
+                            }
+                        }
+                        s.notice=e.to_string()
+                    },
                     Ok(v)=>match cmd.as_str(){
-                        "telegram_start"|"telegram_finish"=>{
+                        "telegram_start"|"telegram_finish"|"telegram_qr_start"|"telegram_qr_poll"=>{
                             if let Some(editor)=&mut s.editor{
                                 let t=&mut editor.draft["target"];
                                 if t["type"]!="telegram"{return}
                                 for k in ["api_hash","login_code","cloud_password"]{t[k]=json!("");}
+                                if v["qr"].is_array() || v["waiting"]==true {
+                                    if v["qr"].is_array() {
+                                        editor.qr=Some(v["qr"].clone());
+                                        t["flow"]=v["flow"].clone();
+                                        editor.fields.clear();
+                                    }
+                                    let flow=t["flow"].clone();
+                                    s.wait_qr(flow,cx);
+                                    cx.notify();
+                                    return;
+                                }
+                                editor.qr=None;
                                 if cmd=="telegram_start" {
                                     t["flow"]=v["flow"].clone();
                                     s.notice="Введите код из Telegram и подтвердите вход.".into()
@@ -362,6 +401,7 @@ impl Client {
     fn edit(&mut self, form: Form, value: Value, cx: &mut Context<Self>) {
         self.notice.clear();
         self.editor = Some(editor::Editor {
+            qr: None,
             form,
             draft: form.edit(value),
             fields: Default::default(),

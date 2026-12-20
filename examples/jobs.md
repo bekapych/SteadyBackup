@@ -65,6 +65,12 @@ IPC-команды: `status`, `list_jobs`, `get_job {job_id}`, `save_job {job}`,
 тома всех назначений задания до `1900m`, меньший размер сохраняется. Внешние имена видны в Telegram.
 IPC администратора: `telegram_start {api_id,api_hash,phone,channel}` (пустая строка канала — создать),
 `telegram_finish {flow,value}` (код; при `two_factor:true` повторить с облачным паролем).
+Для входа без номера телефона вызовите `telegram_qr_start {api_id,api_hash,channel}`.
+Отобразите `qr` (строки из 0 и 1, единица — чёрный модуль, белая рамка в четыре модуля).
+В том же сеансе Windows вызывайте `telegram_qr_poll {flow}` с паузой в секунду после ответа.
+При `waiting:true` оставьте код на экране, при новом `qr` замените его. При `two_factor:true`
+скройте QR и передайте облачный пароль через `telegram_finish {flow,value}`. Для отмены —
+`telegram_cancel {flow}`. Не сохраняйте матрицу, идентификатор входа или ответ в журналах.
 За один раз доступен один мастер входа, срок 5 минут. Ответ — `account` и `channel`.
 `telegram_list {id}` перечисляет полные наборы в хранилище и его подпапках;
 `telegram_download {id,batch}` возвращает `path` после проверки всех томов.
