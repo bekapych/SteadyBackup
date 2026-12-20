@@ -80,7 +80,10 @@ enum Request {
     TelegramCancel { flow:Uuid },
     TelegramFinish { flow:Uuid, value:String },
     TelegramList { id:String },
-    TelegramDownload { id:String, batch:Uuid },
+    /// Скачивание набора SteadyBackup (`batch`) или файла из индекса TeleDrive (`file`).
+    TelegramDownload { id:String, #[serde(default)] batch:Option<Uuid>, #[serde(default)] file:Option<String> },
+    /// Сделать канал существующего хранилища видимым в TeleDrive (заголовок и индекс).
+    TelegramCompat { id:String },
     /// Виртуальные машины Hyper-V на этом компьютере.
     ListVms,
     /// Базы сервера MS SQL или PostgreSQL для источника из формы задания (подключение или
@@ -428,10 +431,18 @@ fn dispatch_in(engine: &Arc<Engine>, raw: Value, admin: bool, desktop: u32) -> R
             let (account,folder)=telegram_target(engine,&id)?;
             json!({"id":id,"items":steady_core::destination::telegram::backups(&engine.data_dir,account,&folder)?})
         }
-        Request::TelegramDownload {id,batch} => {
+        Request::TelegramDownload {id,batch,file} => {
             let (account,folder)=telegram_target(engine,&id)?;
-            let path=steady_core::destination::telegram::download(&engine.data_dir,account,&folder,batch)?;
+            let path=match (batch,file) {
+                (Some(batch),None)=>steady_core::destination::telegram::download(&engine.data_dir,account,&folder,batch)?,
+                (None,Some(file))=>steady_core::destination::telegram::download_file(&engine.data_dir,account,&file)?,
+                _=>bail!("Укажите набор или файл TeleDrive"),
+            };
             json!({"path":path})
+        }
+        Request::TelegramCompat {id} => {
+            let (account,folder)=telegram_target(engine,&id)?;
+            steady_core::destination::telegram::enable_compat(&engine.data_dir,account,&folder)?
         }
         Request::Status => {
             let (running, queue) = engine.snapshot();
@@ -1214,7 +1225,13 @@ mod tests {
         let before=engine.store.load_jobs()?[0].archive.password.clone();
         save(edited)?;
         assert!(before==engine.store.load_jobs()?[0].archive.password);
-        assert!(dispatch(&engine,json!({"cmd":"telegram_list","id":"tg"}),false).unwrap_err().to_string().contains("администраторам"));
+        for cmd in [
+            json!({"cmd":"telegram_list","id":"tg"}),
+            json!({"cmd":"telegram_compat","id":"tg"}),
+            json!({"cmd":"telegram_download","id":"tg","file":"x"}),
+        ] {
+            assert!(dispatch(&engine, cmd, false).unwrap_err().to_string().contains("администраторам"));
+        }
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

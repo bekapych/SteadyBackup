@@ -1,7 +1,8 @@
-//! Приватный канал MTProto. Каталог восстанавливается из подписей документов.
+//! Приватный канал MTProto. Каталог восстанавливается из подписей документов и индекса TeleDrive Schema v3.
+mod index;
 mod login;
 use super::Target;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use grammers_client::{
     media::{Media, Uploaded},
     message::{InputMessage, Message},
@@ -11,10 +12,11 @@ use grammers_client::{
 use login::Connection;
 pub use login::{cancel_login, finish, qr_poll, qr_start, start};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -289,6 +291,192 @@ impl Drive {
         }
         Ok(())
     }
+    fn channel_id(&self) -> String {
+        if self.peer.id.kind() == grammers_client::session::types::PeerKind::Channel {
+            format!("-100{}", self.peer.id.bare_id_unchecked())
+        } else {
+            self.peer.id.to_string()
+        }
+    }
+    /// Базовые записи TeleDrive для всех полных наборов каталога (без uploadedAt).
+    fn our_files(&self, channel: &str) -> Vec<Value> {
+        let mut batches: Vec<_> = self
+            .catalog
+            .values()
+            .filter(|entries| complete(entries))
+            .collect();
+        batches.sort_by_key(|entries| entries.iter().map(|(id, _)| *id).min().unwrap_or(0));
+        batches
+            .into_iter()
+            .filter_map(|entries| our_entry(entries, channel))
+            .collect()
+    }
+    /// Обновляет индекс TeleDrive, сохраняя чужие записи.
+    fn sync_index(&mut self) -> Result<bool> {
+        self.sync_index_mode(false)
+    }
+    fn sync_all_index(&mut self) -> Result<bool> {
+        self.sync_index_mode(true)
+    }
+    fn sync_index_mode(&mut self, all_folders: bool) -> Result<bool> {
+        let channel = self.channel_id();
+        let base = self.our_files(&channel);
+        let mapped = index::mapped_folder(&self.folder);
+        let now = chrono::Utc::now().timestamp_millis();
+        let client = &self.connection.client;
+        let peer = self.peer;
+        self.connection.run(Duration::from_secs(180), async move {
+            index::publish(client, peer, |files| {
+                let desired = desired_entries(&base, files, now);
+                let desired_ids: HashSet<String> = desired
+                    .iter()
+                    .filter_map(|f| f.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect();
+                let is_ours = |file: &Value| {
+                    let id = file.get("id").and_then(Value::as_str).unwrap_or("");
+                    if !id.starts_with("steady:") {
+                        return false;
+                    }
+                    if all_folders || desired_ids.contains(id) {
+                        return true;
+                    }
+                    let path = file
+                        .get("folderPath")
+                        .and_then(Value::as_str)
+                        .map(index::normalize_folder)
+                        .unwrap_or_else(|| "/".into());
+                    path == mapped
+                };
+                let existing: Vec<Value> =
+                    files.iter().filter(|f| is_ours(f)).cloned().collect();
+                if same_entries(&existing, &desired) {
+                    return Ok(false);
+                }
+                files.retain(|f| !is_ours(f));
+                files.extend(desired);
+                Ok(true)
+            })
+            .await
+        })
+    }
+}
+
+fn our_entry(entries: &[(i32, Entry)], channel: &str) -> Option<Value> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    let (first_id, first) = sorted.first()?;
+    let mut value = json!({
+        "id": format!("steady:{}", first.batch.id),
+        "name": archive_name(&first.name),
+        "size": sorted.iter().map(|(_, e)| e.size).sum::<u64>(),
+        "mime": "application/x-7z-compressed",
+        "folderPath": index::mapped_folder(&first.folder),
+        "messageId": *first_id,
+        "channelId": channel,
+        "uploadedAt": 0,
+        "starred": false,
+        "trashed": false,
+        "archived": false,
+    });
+    if sorted.len() > 1 {
+        let segments: Vec<Value> = sorted
+            .iter()
+            .map(|(id, e)| json!({"messageId": id, "size": e.size}))
+            .collect();
+        value["segments"] = Value::Array(segments);
+    } else {
+        value["hash"] = Value::String(first.sha256.clone());
+    }
+    Some(value)
+}
+
+/// Слияние с существующей записью сохраняет поля TeleDrive (starred, trashed,
+/// lastOpenedAt, неизвестные) и стабильный uploadedAt, чтобы индекс не переписывался
+/// при каждом запуске задания.
+fn merge_our_entry(mut base: Value, existing: Option<&Value>, now: i64) -> Value {
+    let Some(prev) = existing.and_then(Value::as_object) else {
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("uploadedAt".into(), Value::from(now));
+        }
+        return base;
+    };
+    let Some(base_obj) = base.as_object() else {
+        return base;
+    };
+    let mut out = prev.clone();
+    for key in [
+        "id",
+        "name",
+        "size",
+        "mime",
+        "folderPath",
+        "messageId",
+        "channelId",
+    ] {
+        if let Some(value) = base_obj.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    let uploaded = prev
+        .get("uploadedAt")
+        .filter(|v| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0))
+        .cloned()
+        .unwrap_or_else(|| Value::from(now));
+    out.insert("uploadedAt".into(), uploaded);
+    if let Some(segments) = base_obj.get("segments") {
+        out.insert("segments".into(), segments.clone());
+        out.remove("hash");
+    } else if let Some(hash) = base_obj.get("hash") {
+        out.insert("hash".into(), hash.clone());
+        out.remove("segments");
+    }
+    Value::Object(out)
+}
+
+fn desired_entries(base: &[Value], existing: &[Value], now: i64) -> Vec<Value> {
+    let by_id: HashMap<&str, &Value> = existing
+        .iter()
+        .filter_map(|f| Some((f.get("id")?.as_str()?, f)))
+        .collect();
+    base.iter()
+        .cloned()
+        .map(|entry| {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            merge_our_entry(entry, by_id.get(id.as_str()).copied(), now)
+        })
+        .collect()
+}
+
+fn same_entries(left: &[Value], right: &[Value]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut a: Vec<String> = left.iter().map(Value::to_string).collect();
+    let mut b: Vec<String> = right.iter().map(Value::to_string).collect();
+    a.sort();
+    b.sort();
+    a == b
+}
+
+fn is_encrypted(file: &Value) -> bool {
+    file.get("enc")
+        .and_then(|enc| enc.get("v"))
+        .and_then(Value::as_f64)
+        == Some(1.0)
+}
+
+fn archive_name(name: &str) -> String {
+    if let Some((base, suffix)) = name.rsplit_once('.') {
+        if suffix.len() >= 3 && suffix.bytes().all(|b| b.is_ascii_digit()) && base.ends_with(".7z") {
+            return base.to_string();
+        }
+    }
+    name.to_string()
 }
 
 fn checksum(path: &Path) -> Result<String> {
@@ -309,6 +497,14 @@ fn checksum(path: &Path) -> Result<String> {
 impl Target for Drive {
     fn verify(&mut self) -> Result<()> {
         self.verify_batch()
+    }
+    fn finish(&mut self) -> Result<()> {
+        if let Err(err) = self.sync_index() {
+            // Индекс TeleDrive — дополнительный каталог; сбой его записи не должен
+            // отменять уже подтверждённую резервную копию и блокировать состояние.
+            tracing::warn!("Telegram: индекс TeleDrive не обновлён: {err:#}");
+        }
+        Ok(())
     }
     fn describe(&self) -> String {
         "Telegram".into()
@@ -376,21 +572,23 @@ impl Target for Drive {
     }
     fn delete(&mut self, name: &str) -> Result<()> {
         let client = &self.connection.client;
-        let ids: Vec<_> = self
+        let ids: Vec<(i32, Entry)> = self
             .catalog
             .values()
             .filter(|v| complete(v))
             .flatten()
             .filter(|(_, e)| e.name == name)
+            .cloned()
             .collect();
         ensure!(
             ids.len() == 1,
             "Telegram: неоднозначное имя тома, удаление отменено"
         );
-        let (id, entry) = ids[0];
+        let (id, entry) = &ids[0];
+        let id = *id;
         self.connection.run(Duration::from_secs(60), async {
             let msg = client
-                .get_messages_by_id(self.peer, &[*id])
+                .get_messages_by_id(self.peer, &[id])
                 .await?
                 .into_iter()
                 .flatten()
@@ -401,11 +599,15 @@ impl Target for Drive {
                 "Telegram: документ изменён"
             );
             client
-                .delete_messages(self.peer, &[*id])
+                .delete_messages(self.peer, &[id])
                 .await
                 .context("Telegram: удаление тома")?;
             Ok(())
-        })
+        })?;
+        for entries in self.catalog.values_mut() {
+            entries.retain(|(message_id, _)| *message_id != id);
+        }
+        Ok(())
     }
 }
 
@@ -413,14 +615,272 @@ pub fn backups(dir: &Path, account: Uuid, folder: &str) -> Result<Vec<serde_json
     let drive = Drive::connect(dir, account, folder, None, true)?;
     let mut groups: Vec<_> = drive.catalog.values().filter(|v| complete(v)).collect();
     groups.sort_by_key(|v| std::cmp::Reverse(v[0].0));
-    Ok(groups
+    let mut items: Vec<Value> = groups
         .into_iter()
         .map(|v| {
             let e = &v[0].1;
-            serde_json::json!({"batch":e.batch.id,"name":v.iter().map(|(_,e)|&e.name).min(),
+            json!({"kind":"set","batch":e.batch.id,"name":v.iter().map(|(_,e)|&e.name).min(),
             "count":v.len(),"folder":e.folder,"bytes":v.iter().map(|(_,e)|e.size).sum::<u64>()})
         })
-        .collect())
+        .collect();
+    let snapshot = match drive.connection.run(
+        Duration::from_secs(180),
+        index::discover(&drive.connection.client, drive.peer),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            // Сбой общего индекса не должен скрывать собственные наборы SteadyBackup.
+            tracing::warn!("Telegram: индекс TeleDrive не прочитан: {err:#}");
+            None
+        }
+    };
+    if let Some(snapshot) = snapshot {
+        for file in &snapshot.files {
+            let Some(id) = file.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.starts_with("steady:") || file.get("trashed").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let message_id = file.get("messageId").and_then(Value::as_i64).unwrap_or(0);
+            if message_id <= 0 {
+                continue; // виртуальная папка TeleDrive
+            }
+            let count = file
+                .get("segments")
+                .and_then(Value::as_array)
+                .filter(|segments| !segments.is_empty())
+                .map(|segments| segments.len())
+                .unwrap_or(1);
+            items.push(json!({
+                "kind": "file",
+                "file": id,
+                "name": file.get("name").and_then(Value::as_str).unwrap_or("файл"),
+                "folder": file.get("folderPath").and_then(Value::as_str).map(index::normalize_folder).unwrap_or_else(|| "/".into()),
+                "bytes": file.get("size").and_then(Value::as_u64).unwrap_or(0),
+                "count": count,
+                "encrypted": is_encrypted(file),
+            }));
+        }
+    }
+    Ok(items)
+}
+
+fn safe_download_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with([' ', '.']) {
+        out.pop();
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        out.insert(0, '_');
+    }
+    while out.encode_utf16().count() > 200 {
+        out.pop();
+    }
+    while out.ends_with([' ', '.']) {
+        out.pop();
+    }
+    if out.is_empty() {
+        "file".into()
+    } else {
+        out
+    }
+}
+
+/// Скачивает файл, загруженный через TeleDrive, по его записи индекса.
+pub fn download_file(dir: &Path, account: Uuid, file_id: &str) -> Result<PathBuf> {
+    let (connection, peer) = Connection::load(dir, account)?;
+    let snapshot = connection.run(
+        Duration::from_secs(180),
+        index::discover(&connection.client, peer),
+    )?;
+    let snapshot = snapshot.context("Telegram: индекс TeleDrive не найден")?;
+    let file = snapshot
+        .files
+        .iter()
+        .find(|f| f.get("id").and_then(Value::as_str) == Some(file_id))
+        .context("Telegram: файл отсутствует в индексе TeleDrive")?;
+    ensure!(
+        !is_encrypted(file),
+        "Telegram: файл зашифрован TeleDrive (TDE1), SteadyBackup не может его расшифровать"
+    );
+    let name = safe_download_name(file.get("name").and_then(Value::as_str).unwrap_or("file"));
+    let size = file
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|size| *size > 0)
+        .context("Telegram: повреждён размер файла TeleDrive")?;
+    let primary = file
+        .get("messageId")
+        .and_then(Value::as_i64)
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|id| *id > 0)
+        .context("Telegram: у файла нет сообщения")?;
+    let parts: Vec<(i32, u64)> = match file.get("segments") {
+        None | Some(Value::Null) => vec![(primary, size)],
+        Some(Value::Array(segments)) if segments.is_empty() => vec![(primary, size)],
+        Some(Value::Array(segments)) => {
+            let mut parts = Vec::with_capacity(segments.len());
+            let mut seen = HashSet::new();
+            let mut total = 0u64;
+            for segment in segments {
+                let id = segment
+                    .get("messageId")
+                    .and_then(Value::as_i64)
+                    .and_then(|id| i32::try_from(id).ok())
+                    .filter(|id| *id > 0)
+                    .context("Telegram: повреждены сегменты файла TeleDrive")?;
+                let part_size = segment
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .filter(|size| *size > 0)
+                    .context("Telegram: повреждены сегменты файла TeleDrive")?;
+                ensure!(
+                    seen.insert(id),
+                    "Telegram: повреждены сегменты файла TeleDrive"
+                );
+                total = total
+                    .checked_add(part_size)
+                    .context("Telegram: слишком большой размер файла TeleDrive")?;
+                parts.push((id, part_size));
+            }
+            ensure!(!parts.is_empty(), "Telegram: повреждены сегменты файла TeleDrive");
+            ensure!(
+                parts[0].0 == primary,
+                "Telegram: повреждены сегменты файла TeleDrive"
+            );
+            ensure!(
+                total == size,
+                "Telegram: размер файла не совпадает с сегментами"
+            );
+            parts
+        }
+        Some(_) => bail!("Telegram: повреждены сегменты файла TeleDrive"),
+    };
+    let expected_hash = match file.get("hash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(hash))
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Some(hash.to_ascii_lowercase())
+        }
+        Some(_) => bail!("Telegram: повреждена контрольная сумма файла TeleDrive"),
+    };
+    // Служба SYSTEM никогда не принимает путь записи от клиента.
+    let root = dir.join("downloads");
+    fs::create_dir_all(&root)?;
+    let out = root.join(Uuid::new_v4().to_string());
+    let tmp = out.with_extension("partial");
+    fs::create_dir(&tmp)?;
+    let client = &connection.client;
+    let result = connection.run(Duration::from_secs(6 * 3600), async {
+        let mut target_file = fs::File::create_new(tmp.join(&name))?;
+        let mut total = 0u64;
+        let mut hash = Sha256::new();
+        for (id, expected) in &parts {
+            let msg = client
+                .get_messages_by_id(peer, &[*id])
+                .await?
+                .into_iter()
+                .flatten()
+                .next()
+                .context("Telegram: сегмент файла удалён")?;
+            let media = msg.media().context("Telegram: нет документа")?;
+            let Media::Document(doc) = &media else {
+                bail!("Telegram: сегмент файла не является документом");
+            };
+            ensure!(
+                doc.size().map(|s| s as u64) == Some(*expected),
+                "Telegram: неверный размер документа"
+            );
+            let mut chunks = client.iter_download(&media);
+            let mut part = 0u64;
+            while let Some(bytes) = chunks.next().await? {
+                part += bytes.len() as u64;
+                ensure!(part <= *expected, "Telegram: неверный размер сегмента");
+                total += bytes.len() as u64;
+                hash.update(&bytes);
+                target_file.write_all(&bytes)?;
+            }
+            ensure!(part == *expected, "Telegram: неверный размер сегмента");
+        }
+        ensure!(total == size, "Telegram: неверный размер файла");
+        if let Some(expected) = &expected_hash {
+            ensure!(
+                format!("{:x}", hash.finalize()) == *expected,
+                "Telegram: файл повреждён"
+            );
+        }
+        target_file.sync_all()?;
+        Ok(())
+    });
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &out) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err.into());
+    }
+    Ok(out.join(name))
+}
+
+/// Делает канал хранилища видимым для TeleDrive: переименовывает собственный
+/// канал в `TeleDrive Storage` (если такого канала ещё нет) и записывает индекс.
+pub fn enable_compat(dir: &Path, account: Uuid, _folder: &str) -> Result<Value> {
+    let (connection, peer) = Connection::load(dir, account)?;
+    let client = &connection.client;
+    let raw_id = peer.id.bare_id_unchecked();
+    let (channels, complete) = connection.run(Duration::from_secs(60), async {
+        Ok::<_, anyhow::Error>(login::dialog_channels(client).await)
+    })?;
+    if !complete {
+        bail!("Telegram: не удалось проверить список чатов Telegram");
+    }
+    let own = channels
+        .iter()
+        .find(|c| c.id == raw_id && c.creator)
+        .context("Telegram: канал недоступен")?;
+    if !login::is_storage_title(&own.title) {
+        if let Some(other) = channels
+            .iter()
+            .find(|c| c.id != raw_id && c.is_own_private() && login::is_storage_title(&c.title))
+        {
+            anyhow::bail!(
+                "Telegram: в аккаунте уже есть канал TeleDrive Storage (ID {}). Подключите его при настройке хранилища.",
+                other.id
+            );
+        }
+        connection.run(Duration::from_secs(60), async move {
+            let channel: tl::enums::InputChannel = peer.into();
+            client
+                .invoke(&tl::functions::channels::EditTitle {
+                    channel,
+                    title: login::STORAGE_TITLE.into(),
+                })
+                .await
+                .context("Telegram: переименование канала")?;
+            Ok(())
+        })?;
+    }
+    // Полный обход канала индексирует наборы во всех папках хранилища, не только в корне.
+    let mut drive = Drive::connect(dir, account, "", None, true)?;
+    let updated = drive.sync_all_index()?;
+    Ok(json!({"channel": drive.channel_id(), "title": login::STORAGE_TITLE, "updated": updated}))
 }
 
 pub fn download(dir: &Path, account: Uuid, folder: &str, batch: Uuid) -> Result<PathBuf> {
@@ -437,36 +897,46 @@ pub fn download(dir: &Path, account: Uuid, folder: &str, batch: Uuid) -> Result<
     let tmp = out.with_extension("partial");
     fs::create_dir(&tmp)?;
     let client = &drive.connection.client;
-    for (id, e) in entries {
-        drive.connection.run(Duration::from_secs(6 * 3600), async {
-            let msg = client
-                .get_messages_by_id(drive.peer, &[*id])
-                .await?
-                .into_iter()
-                .flatten()
-                .next()
-                .context("Telegram: том удалён")?;
-            ensure!(parse(&msg).as_ref() == Some(e), "Telegram: том изменён");
-            let media = msg.media().context("Telegram: нет документа")?;
-            let mut chunks = client.iter_download(&media);
-            let mut file = fs::File::create_new(tmp.join(&e.name))?;
-            let mut hash = Sha256::new();
-            let mut size = 0;
-            while let Some(bytes) = chunks.next().await? {
-                size += bytes.len() as u64;
-                ensure!(size <= e.size, "Telegram: неверный размер");
-                hash.update(&bytes);
-                file.write_all(&bytes)?;
-            }
-            ensure!(
-                size == e.size && format!("{:x}", hash.finalize()) == e.sha256,
-                "Telegram: том повреждён"
-            );
-            file.sync_all()?;
-            Ok(())
-        })?;
+    let result: Result<()> = (|| {
+        for (id, e) in entries {
+            drive.connection.run(Duration::from_secs(6 * 3600), async {
+                let msg = client
+                    .get_messages_by_id(drive.peer, &[*id])
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .context("Telegram: том удалён")?;
+                ensure!(parse(&msg).as_ref() == Some(e), "Telegram: том изменён");
+                let media = msg.media().context("Telegram: нет документа")?;
+                let mut chunks = client.iter_download(&media);
+                let mut file = fs::File::create_new(tmp.join(&e.name))?;
+                let mut hash = Sha256::new();
+                let mut size = 0;
+                while let Some(bytes) = chunks.next().await? {
+                    size += bytes.len() as u64;
+                    ensure!(size <= e.size, "Telegram: неверный размер");
+                    hash.update(&bytes);
+                    file.write_all(&bytes)?;
+                }
+                ensure!(
+                    size == e.size && format!("{:x}", hash.finalize()) == e.sha256,
+                    "Telegram: том повреждён"
+                );
+                file.sync_all()?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
     }
-    fs::rename(tmp, &out)?;
+    if let Err(err) = fs::rename(&tmp, &out) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err.into());
+    }
     Ok(out)
 }
 
@@ -547,5 +1017,91 @@ mod tests {
             limit_volume(&mut v);
             assert_eq!(v.as_deref(), Some(want));
         }
+    }
+    #[test]
+    fn archive_names_strip_volume_suffix() {
+        assert_eq!(
+            archive_name("Учёт_20261220_001200_full.7z.001"),
+            "Учёт_20261220_001200_full.7z"
+        );
+        assert_eq!(
+            archive_name("Учёт_20261220_001200_full.7z"),
+            "Учёт_20261220_001200_full.7z"
+        );
+        assert_eq!(archive_name("a.7z.partial"), "a.7z.partial");
+        assert_eq!(archive_name("a.7z.7"), "a.7z.7");
+    }
+    #[test]
+    fn index_entries_are_stable_and_preserve_teledrive_fields() {
+        let entry = |batch: Batch, folder: &str, name: &str, size: u64| Entry {
+            batch,
+            folder: folder.into(),
+            name: name.into(),
+            size,
+            sha256: "c".repeat(64),
+        };
+        let multi = Upload::new(2).unwrap().batch;
+        let entries = vec![
+            (12, entry(multi, "Хранилище/Задание", "set.7z.002", 200)),
+            (11, entry(multi, "Хранилище/Задание", "set.7z.001", 100)),
+        ];
+        let base = our_entry(&entries, "-100123").unwrap();
+        assert_eq!(base["id"], format!("steady:{}", multi.id));
+        assert_eq!(base["name"], "set.7z");
+        assert_eq!(base["size"], 300);
+        assert_eq!(base["folderPath"], "/SteadyBackup/Хранилище/Задание");
+        assert_eq!(base["messageId"], 11);
+        assert_eq!(base["segments"][0], json!({"messageId": 11, "size": 100}));
+        assert_eq!(base["segments"][1], json!({"messageId": 12, "size": 200}));
+        assert!(base.get("hash").is_none());
+
+        let mut existing = base.clone();
+        existing["uploadedAt"] = json!(1700000000000i64);
+        existing["starred"] = json!(true);
+        existing["lastOpenedAt"] = json!(1700000000123i64);
+        existing["custom"] = json!({"x": 1});
+        let merged = merge_our_entry(base.clone(), Some(&existing), 1800000000000);
+        assert_eq!(merged["uploadedAt"], 1700000000000i64);
+        assert_eq!(merged["starred"], true);
+        assert_eq!(merged["lastOpenedAt"], 1700000000123i64);
+        assert_eq!(merged["custom"]["x"], 1);
+        assert!(same_entries(
+            &[existing.clone(), merged.clone()],
+            &[merged.clone(), existing.clone()]
+        ));
+        let desired = desired_entries(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&existing),
+            1800000000000,
+        );
+        assert_eq!(desired[0]["uploadedAt"], 1700000000000i64);
+        assert!(!same_entries(&desired, std::slice::from_ref(&base)));
+
+        let single = Upload::new(1).unwrap().batch;
+        let single_base = our_entry(
+            &[(21, entry(single, "f", "one.7z", 5))],
+            "-100123",
+        )
+        .unwrap();
+        assert!(single_base.get("segments").is_none());
+        assert_eq!(single_base["hash"], "c".repeat(64));
+        let stale = json!({
+            "id": single_base["id"],
+            "uploadedAt": 5,
+            "segments": [{"messageId": 1, "size": 1}],
+            "hash": "old"
+        });
+        let upgraded = merge_our_entry(single_base.clone(), Some(&stale), 99);
+        assert!(upgraded.get("segments").is_none());
+        assert_eq!(upgraded["hash"], "c".repeat(64));
+        let fresh = merge_our_entry(single_base, None, 1234);
+        assert_eq!(fresh["uploadedAt"], 1234);
+    }
+    #[test]
+    fn encrypted_flag_matches_teledrive() {
+        assert!(is_encrypted(&json!({"enc": {"v": 1}})));
+        assert!(!is_encrypted(&json!({"enc": {"v": 2}})));
+        assert!(!is_encrypted(&json!({"enc": null})));
+        assert!(!is_encrypted(&json!({})));
     }
 }

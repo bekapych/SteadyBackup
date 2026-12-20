@@ -365,7 +365,8 @@ impl Client {
                             }
                         }
                         "telegram_list"=>s.telegram=Some(v),
-                        "telegram_download"=>s.notice=format!("Набор скачан, SHA-256 проверен: {}",text(&v["path"])),
+                        "telegram_download"=>s.notice=format!("Скачано: {}",text(&v["path"])),
+                        "telegram_compat"=>s.notice=format!("Канал TeleDrive готов: {}",text(&v["channel"])),
                         "get_job"=>s.edit(Form::Job,v,cx),
                         "get_notify"=>s.edit(Form::Notify,v,cx),
                         "gdrive_auth_start"=>{

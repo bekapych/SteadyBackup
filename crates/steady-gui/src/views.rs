@@ -731,6 +731,12 @@ impl Client {
                                 json!({"cmd":"telegram_list","id":id}),
                                 None,
                             ));
+                            actions = actions.child(self.command(
+                                cx,
+                                "TeleDrive",
+                                json!({"cmd":"telegram_compat","id":id}),
+                                Some("Сделать канал видимым в TeleDrive? Служба переименует собственный канал в TeleDrive Storage и проиндексирует существующие копии, сохранив чужие файлы.".into()),
+                            ));
                         }
                         actions = actions.child(self.command(
                             cx,
@@ -1060,13 +1066,51 @@ impl Render for Client {
         if let Some(catalog) = &self.telegram {
             let items = list(&catalog["items"]);
             let mut rows = v_flex().gap_3().child(heading(format!(
-                "Telegram · Готовых наборов: {}",
+                "Telegram · Записей: {}",
                 items.len()
             )));
             for entry in items {
-                rows=rows.child(panel(cx).child(format!("{} / {} · Томов: {} · {} байт",text(&entry["folder"]),text(&entry["name"]),entry["count"],entry["bytes"]))
-                    .child(self.command(cx,"Скачать набор",json!({"cmd":"telegram_download","id":catalog["id"],"batch":entry["batch"]}),
-                        Some("Скачать все тома в папку downloads службы и проверить SHA-256?".into()))));
+                if entry.get("file").is_some() {
+                    let mut title = format!(
+                        "{} / {} · Частей: {} · {} байт",
+                        text(&entry["folder"]),
+                        text(&entry["name"]),
+                        entry["count"],
+                        entry["bytes"]
+                    );
+                    if entry["encrypted"] == true {
+                        title.push_str(" · зашифрован TeleDrive");
+                    }
+                    let mut row = panel(cx).child(title);
+                    if entry["encrypted"] == true {
+                        row = row.child("Расшифровка TDE1 в SteadyBackup не поддерживается");
+                    } else {
+                        row = row.child(self.command(
+                            cx,
+                            "Скачать файл",
+                            json!({"cmd":"telegram_download","id":catalog["id"],"file":entry["file"]}),
+                            Some("Скачать файл из канала и проверить SHA-256, если он указан?".into()),
+                        ));
+                    }
+                    rows = rows.child(row);
+                } else {
+                    rows = rows.child(
+                        panel(cx)
+                            .child(format!(
+                                "{} / {} · Томов: {} · {} байт",
+                                text(&entry["folder"]),
+                                text(&entry["name"]),
+                                entry["count"],
+                                entry["bytes"]
+                            ))
+                            .child(self.command(
+                                cx,
+                                "Скачать набор",
+                                json!({"cmd":"telegram_download","id":catalog["id"],"batch":entry["batch"]}),
+                                Some("Скачать все тома в папку downloads службы и проверить SHA-256?".into()),
+                            )),
+                    );
+                }
             }
             return root.child(
                 body.child(button(

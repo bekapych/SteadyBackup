@@ -103,7 +103,7 @@ pub fn call(mut query: Value) -> Result<Value> {
     }
     let timeout = match query["cmd"].as_str() {
         Some("telegram_download") => 24 * 3600,
-        Some("telegram_list" | "telegram_finish" | "telegram_qr_poll" | "test_storage") => 280,
+        Some("telegram_list" | "telegram_finish" | "telegram_qr_poll" | "telegram_compat" | "test_storage") => 280,
         Some("gdrive_auth_finish") => 320,
         Some("list_its_configurations") => 140,
         Some("auth_status" | "status" | "list_jobs" | "history") => 10,
