@@ -1186,6 +1186,20 @@ mod tests {
     }
 
     #[test]
+    fn telegram_qr_admin_only_and_no_phone() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("steady-qr-{}", Uuid::new_v4()));
+        let engine = Engine::new(dir, None, true);
+        let start = json!({"cmd":"telegram_qr_start","api_id":0,"api_hash":"invalid"});
+        let poll = json!({"cmd":"telegram_qr_poll","flow":Uuid::new_v4()});
+        for req in [&start,&poll] {
+            assert!(dispatch(&engine,req.clone(),false).unwrap_err().to_string().contains("администраторам"));
+        }
+        assert!(dispatch(&engine,start,true).unwrap_err().to_string().contains("API ID"));
+        assert!(dispatch(&engine,poll,true).unwrap_err().to_string().contains("QR"));
+        Ok(())
+    }
+
+    #[test]
     fn telegram_storage_model() -> Result<()> {
         let storage: Storage = serde_json::from_value(json!({"name":"TG","id":"tg",
             "target":{"type":"telegram","account":Uuid::new_v4(),"folder":"demo"}}))?;
