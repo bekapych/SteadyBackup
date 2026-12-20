@@ -1046,6 +1046,42 @@ fn source_kind(j: &Job) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_access_requires_separate_logins() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("steady-access-{}", Uuid::new_v4()));
+        let engine = Engine::new(dir.clone(), None, true);
+        let password = Uuid::new_v4().to_string();
+        let set = json!({"cmd":"auth_change","new_password":password});
+        assert!(dispatch(&engine, set.clone(), false).is_err());
+        let admin = dispatch(&engine, set, true)?;
+        for elevated in [true, false] {
+            for cmd in ["status","list_jobs","history","export_settings"] {
+                assert!(dispatch(&engine, json!({"cmd":cmd}), elevated).is_err());
+            }
+        }
+        let login = json!({"cmd":"auth_login","password":password});
+        let user = dispatch(&engine, login.clone(), false)?;
+        assert!(admin["session"] != user["session"]);
+        let query = json!({"cmd":"status","session":user["session"]});
+        assert_eq!(dispatch(&engine, query.clone(), false)?["admin"], false);
+        assert!(dispatch(&engine, json!({"cmd":"clear_history","session":user["session"]}), false).is_err());
+        let restart = Engine::new(dir.clone(), None, true);
+        assert!(dispatch(&restart, query.clone(), false).is_err());
+        dispatch(&restart, login, false)?;
+        dispatch(&engine, json!({"cmd":"auth_change","password":password,"session":admin["session"],"new_password":Uuid::new_v4()}), true)?;
+        assert!(dispatch(&engine, query, false).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_storage_model() -> Result<()> {
+        let storage: Storage = serde_json::from_value(json!({"name":"TG","id":"tg",
+            "target":{"type":"telegram","account":Uuid::new_v4(),"folder":"demo"}}))?;
+        assert_eq!(storage.target.type_name(), "telegram");
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn one_c_settings_round_trip_without_exposing_credentials() -> Result<()> {
