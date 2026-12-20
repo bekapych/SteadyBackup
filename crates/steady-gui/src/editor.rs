@@ -12,7 +12,13 @@ fn secret(k: &str) -> bool {
     k.ends_with("password")
         || matches!(
             k,
-            "key_passphrase" | "unlock_code" | "bot_token" | "client_secret" | "refresh_token"
+            "key_passphrase"
+                | "unlock_code"
+                | "bot_token"
+                | "client_secret"
+                | "refresh_token"
+                | "api_hash"
+                | "login_code"
         )
 }
 fn optional_number(k: &str) -> bool {
@@ -95,7 +101,7 @@ fn options(path: &str, key: &str, parent: &Value) -> &'static [&'static str] {
         "type" => match path {
             "/source" => SOURCES,
             "/schedule" => SCHEDULES,
-            "/target" => &TARGETS[..5],
+            "/target" => STORAGE_TYPES,
             "" => CONNECTIONS,
             _ => TARGETS,
         },
@@ -228,6 +234,16 @@ impl Client {
             _ => 9,
         });
         for k in keys {
+            if path == "/target" && data["type"] == "telegram" {
+                let pending = !data["flow"].is_null();
+                if matches!(k, "flow" | "two_factor" | "account")
+                    || (matches!(k, "api_id" | "api_hash" | "phone" | "channel") && pending)
+                    || (k == "login_code" && (!pending || data["two_factor"] == true))
+                    || (k == "cloud_password" && data["two_factor"] != true)
+                {
+                    continue;
+                }
+            }
             let server = self
                 .editor
                 .as_ref()
@@ -253,6 +269,14 @@ impl Client {
             let val = &data[k];
             let p = format!("{path}/{k}");
             let title = match (k, path) {
+                ("api_id", "/target") => "API ID (my.telegram.org)",
+                ("api_hash", "/target") => "API Hash",
+                ("channel", "/target") => {
+                    "ID своего приватного канала (пусто — создать SteadyBackup)"
+                }
+                ("phone", "/target") => "Телефон с кодом страны (+…) ",
+                ("login_code", "/target") => "Код из Telegram",
+                ("cloud_password", "/target") => "Облачный пароль Telegram (2FA)",
                 ("type", _) => "Тип",
                 ("ib_path", _) if server => r"Сервер и база (сервер\имя или сервер:порт\имя)",
                 ("to", "/email") => "Получатели",
@@ -568,7 +592,15 @@ impl Client {
             }
             "email" | "telegram" => json!({"cmd":"test_notify","channel":cmd,"settings":v}),
             "telegram_chats" => json!({"cmd":cmd,"bot_token":v["telegram"]["bot_token"]}),
-            "test_storage" => json!({"cmd":cmd,"storage":v}),
+            "test_storage" => json!({"cmd":cmd,"storage":Form::Storage.save(v)["storage"]}),
+            "telegram_start" => {
+                let t = &v["target"];
+                json!({"cmd":cmd,"api_id":t["api_id"],"api_hash":t["api_hash"],"phone":t["phone"],"channel":t["channel"]})
+            }
+            "telegram_finish" => {
+                let t = &v["target"];
+                json!({"cmd":cmd,"flow":t["flow"],"value":if t["two_factor"]==true{&t["cloud_password"]}else{&t["login_code"]}})
+            }
             "gdrive_auth_start" => json!({"cmd":cmd,"client_id":v["target"]["client_id"]}),
             "list_its_configurations" => {
                 json!({"cmd":cmd,"username":v["source"]["its_accounts"][0]["username"],"password":v["source"]["its_accounts"][0]["password"],"proxy":v["source"]["proxy"],"insecure_tls":v["source"]["insecure_tls"]})
@@ -604,6 +636,28 @@ impl Client {
             },
             Form::Storage => {
                 extra.push(("test_storage", "Проверить"));
+                if data["target"]["type"] == "telegram" {
+                    if data["target"]["flow"].is_null() {
+                        extra.push(("telegram_start", "Получить код"))
+                    } else {
+                        extra.push(("telegram_finish", "Подтвердить вход"));
+                        actions = actions.child(button(
+                            cx,
+                            "tg-reset",
+                            "Начать заново",
+                            false,
+                            |s, _, cx| {
+                                mutate(s, cx, |v| {
+                                    let t = &mut v["target"];
+                                    t["flow"] = Value::Null;
+                                    t["two_factor"] = json!(false);
+                                    t["login_code"] = json!("");
+                                    t["cloud_password"] = json!("");
+                                })
+                            },
+                        ));
+                    }
+                }
                 if data["target"]["type"] == "google_drive" {
                     extra.push(("gdrive_auth_start", "Войти в Google"))
                 }
@@ -623,7 +677,15 @@ impl Client {
                 s.send_editor(cmd, c)
             }))
         }
-        let fields = self.object("", &data, w, cx);
+        let mut fields = self.object("", &data, w, cx);
+        if data["target"]["type"] == "telegram" {
+            let status = if data["target"]["account"] == NIL {
+                "Вход не выполнен."
+            } else {
+                "Аккаунт подключён. Для замены выполните вход повторно."
+            };
+            fields=fields.child(format!("{status} В задании выберите это хранилище и задайте пароль архива 7-Zip. Размер тома — до 1900 МиБ."));
+        }
         v_flex().flex_1().min_h_0().gap_3().child(actions).child(
             div()
                 .id("edit-scroll")

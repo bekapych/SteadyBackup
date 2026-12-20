@@ -18,7 +18,7 @@ use std::sync::Arc;
 use steady_core::destination::gdrive;
 use steady_core::resources::{Connection, Resources, Storage};
 use steady_core::Job;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use uuid::Uuid;
 
@@ -74,6 +74,10 @@ enum Request {
     TestNotify { channel: String, settings: steady_core::notify::NotifySettings },
     /// Чаты, недавно писавшие боту (для выбора chat_id).
     TelegramChats { bot_token: String },
+    TelegramStart { api_id:i32, api_hash:String, phone:String, #[serde(default)] channel:String },
+    TelegramFinish { flow:Uuid, value:String },
+    TelegramList { id:String },
+    TelegramDownload { id:String, batch:Uuid },
     /// Виртуальные машины Hyper-V на этом компьютере.
     ListVms,
     /// Базы сервера MS SQL или PostgreSQL для источника из формы задания (подключение или
@@ -244,7 +248,7 @@ fn own_user_sid() -> Option<Vec<u8>> {
 /// включённые группы, поэтому в отфильтрованном UAC-токене (группа «Администраторы» там
 /// помечена deny-only) проверка не проходит.
 ///
-/// Вызывать до первого чтения из канала не нужно: олицетворение доступно после connect().
+/// Вызывается после чтения запроса, до передачи работы фоновому потоку.
 fn client_is_admin(pipe: &NamedPipeServer) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -309,12 +313,16 @@ unsafe fn create_secure(opts: &ServerOptions, sddl: &str) -> Result<NamedPipeSer
 }
 
 async fn handle(engine: Arc<Engine>, pipe: NamedPipeServer) -> Result<()> {
-    let admin = client_is_admin(&pipe);
-    let (r, mut w) = tokio::io::split(pipe);
-    let mut reader = BufReader::new(r);
+    use std::os::windows::io::AsRawHandle;
+    let mut desktop = 0;
+    // Дескриптор принадлежит pipe на всё время вызова.
+    if unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut desktop) } == 0 {
+        bail!("Не удалось определить сеанс Windows");
+    }
+    let mut reader = BufReader::new(pipe);
     loop {
         let mut buf = Vec::new();
-        let n = reader.read_until(b'\n', &mut buf).await?;
+        let n = (&mut reader).take(8 * 1024 * 1024 + 1).read_until(b'\n', &mut buf).await?;
         if n == 0 {
             break;
         }
@@ -323,7 +331,7 @@ async fn handle(engine: Arc<Engine>, pipe: NamedPipeServer) -> Result<()> {
             let reply = json!({ "ok": false, "error": "запрос слишком большой" });
             let mut s = serde_json::to_string(&reply)?;
             s.push('\n');
-            w.write_all(s.as_bytes()).await?;
+            reader.get_mut().write_all(s.as_bytes()).await?;
             break;
         }
         let line = String::from_utf8_lossy(&buf);
@@ -334,15 +342,17 @@ async fn handle(engine: Arc<Engine>, pipe: NamedPipeServer) -> Result<()> {
         let mut raw: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         let id = take_correlation_id(&mut raw);
         let e = engine.clone();
-        let res = tokio::task::spawn_blocking(move || dispatch(&e, raw, admin)).await?;
+        // Олицетворение именованного канала относится к последнему прочитанному сообщению.
+        let admin = client_is_admin(reader.get_ref());
+        let res = tokio::task::spawn_blocking(move || dispatch_in(&e, raw, admin, desktop)).await?;
         let reply = match res {
             Ok(v) => json!({ "id": id, "ok": true, "result": v }),
             Err(err) => json!({ "id": id, "ok": false, "error": format!("{err:#}") }),
         };
         let mut s = serde_json::to_string(&reply)?;
         s.push('\n');
-        w.write_all(s.as_bytes()).await?;
-        w.flush().await?;
+        reader.get_mut().write_all(s.as_bytes()).await?;
+        reader.get_mut().flush().await?;
     }
     Ok(())
 }
@@ -364,8 +374,20 @@ fn take_correlation_id(raw: &mut Value) -> Value {
     Value::Null
 }
 
+#[cfg(test)]
 fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
-    let req: Request = serde_json::from_value(raw).map_err(|e| anyhow!("неверный запрос: {e}"))?;
+    dispatch_in(engine, raw, admin, 0)
+}
+
+fn dispatch_in(engine: &Arc<Engine>, raw: Value, admin: bool, desktop: u32) -> Result<Value> {
+    if let Some(reply) = engine.access.lock().map_err(|_| anyhow!("Вход недоступен"))?
+        .check(&engine.data_dir, &raw, admin, desktop)? {
+        return Ok(reply);
+    }
+    let sensitive = raw["cmd"].as_str().is_some_and(|s|s.starts_with("telegram_"));
+    let req: Request = serde_json::from_value(raw).map_err(|e| if sensitive {
+        anyhow!("Telegram: проверьте параметры запроса")
+    } else {anyhow!("неверный запрос: {e}")})?;
     let read_only = matches!(
         req,
         Request::Status
@@ -383,6 +405,20 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
         bail!("доступ запрещён: команда доступна только администраторам");
     }
     Ok(match req {
+        Request::TelegramStart {api_id,api_hash,phone,channel} => {
+            let flow=steady_core::destination::telegram::start(api_id,&api_hash,&phone,&channel)?;
+            json!({"flow":flow})
+        }
+        Request::TelegramFinish {flow,value} => steady_core::destination::telegram::finish(&engine.data_dir,flow,&value)?,
+        Request::TelegramList {id} => {
+            let (account,folder)=telegram_target(engine,&id)?;
+            json!({"id":id,"items":steady_core::destination::telegram::backups(&engine.data_dir,account,&folder)?})
+        }
+        Request::TelegramDownload {id,batch} => {
+            let (account,folder)=telegram_target(engine,&id)?;
+            let path=steady_core::destination::telegram::download(&engine.data_dir,account,&folder,batch)?;
+            json!({"path":path})
+        }
         Request::Status => {
             let (running, queue) = engine.snapshot();
             json!({ "version": env!("CARGO_PKG_VERSION"), "running": running, "queue": queue, "admin": admin, "onec_sessions": true,
@@ -417,6 +453,9 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
         }
         Request::GetJob { job_id } => {
             let mut job = engine.store.load_jobs()?.into_iter().find(|j| j.id == job_id).context("задание не найдено")?;
+            if job.archive.password.as_deref().is_some_and(|p| !p.is_empty()) {
+                job.archive.password = Some("dpapi:stored".into());
+            }
             if let steady_core::Source::OneC { password, unlock_code, .. } = &mut job.source {
                 for field in [password, unlock_code] {
                     if field.as_ref().is_some_and(|s| !s.is_empty()) {
@@ -445,6 +484,15 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
                 }
             }
             let previous = existing.into_iter().find(|j| j.id == job.id);
+            if job.archive.password.as_deref() == Some("dpapi:stored") {
+                job.archive.password = previous.as_ref().and_then(|j| j.archive.password.clone());
+            }
+            if !job.archive.enabled || job.archive.password.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                let resources = Resources::new(&engine.data_dir);
+                if job.destinations.iter().any(|d| matches!(resources.resolve_destination(d), Ok(steady_core::Destination::Telegram { .. }))) {
+                    bail!("Telegram: включите 7-Zip и задайте пароль архива");
+                }
+            }
             if let steady_core::Source::OneC { password, unlock_code, sessions, mode, server_base, .. } = &mut job.source {
                 sessions.validate(*mode, *server_base)?;
                 for (field, is_code) in [(password, false), (unlock_code, true)] {
@@ -522,6 +570,11 @@ fn dispatch(engine: &Arc<Engine>, raw: Value, admin: bool) -> Result<Value> {
             json!(items)
         }
         Request::SaveStorage { storage } => {
+            if let steady_core::Destination::Telegram {account,..}=&storage.target {
+                if account.is_nil() || !engine.data_dir.join("telegram").join(format!("{account}.dat")).is_file(){
+                    bail!("Telegram: сначала выполните вход");
+                }
+            }
             let s = Resources::new(&engine.data_dir).save_storage(storage)?;
             json!({ "id": s.id })
         }
@@ -1027,6 +1080,13 @@ fn merge_stored(
     s
 }
 
+fn telegram_target(engine:&Engine,id:&str)->Result<(Uuid,String)>{
+    match Resources::new(&engine.data_dir).storage(id)?.target {
+        steady_core::Destination::Telegram{account,folder}=>Ok((account,folder)),
+        _=>bail!("Выберите хранилище Telegram"),
+    }
+}
+
 fn source_kind(j: &Job) -> &'static str {
     match j.source {
         steady_core::Source::Files { .. } => "files",
@@ -1063,6 +1123,8 @@ mod tests {
         let user = dispatch(&engine, login.clone(), false)?;
         assert!(admin["session"] != user["session"]);
         let query = json!({"cmd":"status","session":user["session"]});
+        assert!(dispatch_in(&engine, query.clone(), false, 1).is_err());
+        assert!(dispatch(&engine, query.clone(), true).is_err());
         assert_eq!(dispatch(&engine, query.clone(), false)?["admin"], false);
         assert!(dispatch(&engine, json!({"cmd":"clear_history","session":user["session"]}), false).is_err());
         let restart = Engine::new(dir.clone(), None, true);
@@ -1070,6 +1132,55 @@ mod tests {
         dispatch(&restart, login, false)?;
         dispatch(&engine, json!({"cmd":"auth_change","password":password,"session":admin["session"],"new_password":Uuid::new_v4()}), true)?;
         assert!(dispatch(&engine, query, false).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_access_logout_throttle_and_remove() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("steady-access-{}", Uuid::new_v4()));
+        let engine = Engine::new(dir.clone(), None, true);
+        let password = Uuid::new_v4().to_string();
+        let session = dispatch(&engine, json!({"cmd":"auth_change","new_password":password}), true)?;
+        assert!(std::fs::read_to_string(dir.join("access.dat"))?.starts_with("dpapi:"));
+        let login = json!({"cmd":"auth_login","password":password});
+        let user = dispatch(&engine, login.clone(), false)?;
+        dispatch(&engine, json!({"cmd":"auth_logout","session":user["session"]}), false)?;
+        assert!(dispatch(&engine, json!({"cmd":"history","session":user["session"]}),false).is_err());
+        assert!(dispatch(&engine, json!({"cmd":"auth_login","password":""}),false).is_err());
+        assert!(dispatch(&engine, login, false).is_err());
+        let restarted = Engine::new(dir.clone(),None,true);
+        let admin=dispatch(&restarted,json!({"cmd":"auth_login","password":password}),true)?;
+        let mut remove=json!({"cmd":"auth_change","password":password,"remove":true,"session":session["session"]});
+        assert!(dispatch(&restarted,remove.clone(),true).is_err());
+        remove["session"]=admin["session"].clone();
+        dispatch(&restarted,remove,true)?;
+        assert!(dispatch(&restarted,json!({"cmd":"status"}),false).is_ok());
+        std::fs::write(dir.join("access.dat"),"")?;
+        assert!(dispatch(&restarted,json!({"cmd":"status"}),false).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_archive_requires_password_and_masks_it() -> Result<()> {
+        let dir=std::env::temp_dir().join(format!("steady-tg-{}",Uuid::new_v4()));
+        let engine=Engine::new(dir.clone(),None,true);
+        let storage:Storage=serde_json::from_value(json!({"name":"TG","id":"tg","target":{"type":"telegram","account":Uuid::new_v4()}}))?;
+        Resources::new(&dir).save_storage(storage)?;
+        let id=Uuid::new_v4();
+        let mut job=json!({"id":id,"name":"tg","enabled":false,"source":{"type":"files","paths":["D:\\test"],"kind":"full"},
+            "destinations":[{"type":"storage","storage":"tg","folder":"sub"}]});
+        let save=|job:Value|dispatch(&engine,json!({"cmd":"save_job","job":job}),true);
+        assert!(save(job.clone()).unwrap_err().to_string().contains("7-Zip"));
+        job["archive"]=json!({"enabled":true,"password":Uuid::new_v4()});
+        save(job)?;
+        let edited=dispatch(&engine,json!({"cmd":"get_job","job_id":id}),true)?;
+        assert_eq!(edited["archive"]["password"],"dpapi:stored");
+        let before=engine.store.load_jobs()?[0].archive.password.clone();
+        save(edited)?;
+        assert!(before==engine.store.load_jobs()?[0].archive.password);
+        assert!(dispatch(&engine,json!({"cmd":"telegram_list","id":"tg"}),false).unwrap_err().to_string().contains("администраторам"));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

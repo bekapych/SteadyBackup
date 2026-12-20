@@ -4,7 +4,7 @@
 param(
     [string]$WixBin = (Join-Path $env:TEMP 'wix314'),
     [string]$Source = (Join-Path $PSScriptRoot '..\target\msi-gpui'),
-    [string]$Out = (Join-Path $PSScriptRoot '..\dist\gpui\SteadyBackup-0.3.0.msi'),
+    [string]$Out = (Join-Path $PSScriptRoot '..\dist\gpui\SteadyBackup-0.4.0.msi'),
     [string]$Icon = (Join-Path $PSScriptRoot '..\gui\res\steady.ico')
 )
 $ErrorActionPreference = 'Stop'

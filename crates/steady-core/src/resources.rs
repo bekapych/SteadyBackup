@@ -504,7 +504,7 @@ pub fn mask_destination(d: &mut Destination) {
             mask(client_secret);
             mask(refresh_token);
         }
-        Destination::Local { .. } | Destination::Storage { .. } => {}
+        Destination::Local { .. } | Destination::Storage { .. } | Destination::Telegram { .. } => {}
     }
 }
 
@@ -558,7 +558,7 @@ pub fn with_subfolder(mut d: Destination, folder: &str) -> Destination {
         Destination::Local { path } | Destination::Smb { path, .. } => *path = join_path(path, folder, '\\'),
         Destination::Sftp { path, .. } => *path = join_path(path, folder, '/'),
         Destination::WebDav { url, .. } => *url = join_path(url, folder, '/'),
-        Destination::GoogleDrive { folder: f, .. } => *f = join_path(f, folder, '/'),
+        Destination::GoogleDrive { folder: f, .. } | Destination::Telegram {folder:f,..} => *f = join_path(f, folder, '/'),
         Destination::Storage { .. } => {}
     }
     d
@@ -599,6 +599,7 @@ fn split_root(d: &Destination) -> (Destination, String, String) {
             *folder = r;
             (f, format!("Google Drive{}", email.as_ref().map(|e| format!(" {e}")).unwrap_or_default()))
         }
+        Destination::Telegram { .. } => (String::new(), "Telegram".into()),
         Destination::Storage { .. } => (String::new(), String::new()),
     };
     (root, folder, name)
@@ -623,6 +624,7 @@ fn same_root(a: &Destination, b: &Destination) -> bool {
             Destination::GoogleDrive { folder: f1, client_id: c1, refresh_token: r1, .. },
             Destination::GoogleDrive { folder: f2, client_id: c2, refresh_token: r2, .. },
         ) => f1 == f2 && c1 == c2 && r1 == r2,
+        (Destination::Telegram { account:a,folder:x }, Destination::Telegram {account:b,folder:y}) => a==b && x==y,
         _ => false,
     }
 }

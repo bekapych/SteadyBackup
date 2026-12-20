@@ -27,6 +27,16 @@ steady restore a.7z b.7z --target D:\Restore   файлы: полная, зат�
 `<data>\keys`, путь в задании меняется. Команда доступна только администратору; содержимое файла
 в журнал не пишется.
 
+### Вход в IPC с версии 0.4.0
+
+`auth_status` возвращает `enabled`, `configured`, `valid`. Если `enabled=true`, передайте
+`auth_login {password}` через локальный именованный канал и добавляйте полученное поле `session`
+в каждый следующий запрос, включая `status`. `auth_logout {session}` завершает вход.
+Администратор задаёт пароль командой `auth_change {new_password}`, для замены нужны также
+`session` и `password` (текущий); для отключения вместо `new_password` передайте `remove:true`.
+После замены используйте новый `session` из ответа. Не передавайте пароли и сеансы через командную
+строку, логи и историю терминала. Скрипты без авторизации работают только при отключённой защите.
+
 IPC-команды: `status`, `list_jobs`, `get_job {job_id}`, `save_job {job}`, `delete_job {job_id}`,
 `copy_job {job_id}`, `export_settings`, `import_settings {text, replace}`,
 `run_job {job_id}`, `cancel_job {job_id}`, `history {limit}`, `clear_history`, `protect {secret}`, `get_settings`, `save_settings {work_dir}`,
@@ -40,6 +50,25 @@ IPC-команды: `status`, `list_jobs`, `get_job {job_id}`, `save_job {job}`,
 
 `list_databases {source}` — базы сервера для источника `ms_sql`, `postgresql` или `mysql` (как в задании: `connection`
 или встроенные поля); заодно проверяет подключение. Только администраторам, тайм-аут 60 с.
+
+### Telegram (MTProto)
+
+Авторизуйте хранилище в GUI по [инструкции](../README.md#telegram-как-дополнительное-хранилище).
+Пример фрагмента задания для сохранённого хранилища `tg`, пароль архива задаётся в GUI:
+
+```json
+{"destinations":[{"type":"storage","storage":"tg","folder":"server-1"}]}
+```
+
+Формат `target` хранилища: `{"type":"telegram","account":"<UUID записи службы>","folder":"backup"}`.
+`archive.enabled` и непустой `archive.password` обязательны. Служба шифрует заголовки и ограничивает
+тома всех назначений задания до `1900m`, меньший размер сохраняется. Внешние имена видны в Telegram.
+IPC администратора: `telegram_start {api_id,api_hash,phone,channel}` (пустая строка канала — создать),
+`telegram_finish {flow,value}` (код; при `two_factor:true` повторить с облачным паролем).
+За один раз доступен один мастер входа, срок 5 минут. Ответ — `account` и `channel`.
+`telegram_list {id}` перечисляет полные наборы в хранилище и его подпапках;
+`telegram_download {id,batch}` возвращает `path` после проверки всех томов.
+При переносе на другой компьютер заново подключите тот же канал по его ID.
 
 ### Обновление программы
 

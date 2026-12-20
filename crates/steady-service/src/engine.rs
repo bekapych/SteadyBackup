@@ -58,6 +58,7 @@ struct Inner {
 }
 
 pub struct Engine {
+    pub access: Mutex<crate::access::Access>,
     pub store: Store,
     pub data_dir: PathBuf,
     pub seven_zip: Option<PathBuf>,
@@ -72,6 +73,7 @@ impl Engine {
     /// (у службы — только файлы, принадлежащие SYSTEM или «Администраторам»).
     pub fn new(data_dir: PathBuf, seven_zip: Option<PathBuf>, console: bool) -> Arc<Self> {
         Arc::new(Self {
+            access: Mutex::default(),
             store: if console { Store::new(&data_dir) } else { Store::for_service(&data_dir) },
             updater: crate::updater::Updater::new(data_dir.clone(), console),
             data_dir,
@@ -557,6 +559,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("steady-tick-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let e = Arc::new(Engine {
+            access: Mutex::default(),
             store: Store::new(&dir),
             updater: crate::updater::Updater::new(dir.clone(), true),
             data_dir: dir.clone(),

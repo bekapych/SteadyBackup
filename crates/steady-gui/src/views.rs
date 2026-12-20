@@ -459,12 +459,17 @@ impl Client {
     fn password_panel(&self, cx: &Context<Self>) -> Div {
         let mut box_ = panel(cx).w(px(416.)).p_8().gap_4();
         if self.locked {
-            box_ = box_
-                .child(heading("SteadyBackup"))
-                .child("Введите пароль для входа")
+            box_ = box_.child(heading("SteadyBackup")).child(if self.legacy {
+                "Введите прежний пароль профиля Windows"
+            } else {
+                "Введите пароль для входа"
+            })
         } else {
-            box_=box_.child(heading(if self.protected{"Изменить пароль"}else{"Установить пароль"}))
-                .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Только для этого пользователя Windows. Расписание и служба работают независимо от входа."))
+            box_=box_.child(heading(if self.protected && !self.legacy{"Изменить пароль"}else{"Установить общий пароль"}))
+                .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Общий пароль интерфейса и IPC для всех пользователей компьютера, включая RDP. Расписание работает без входа."))
+        }
+        if !self.locked && !self.admin() {
+            return box_.child("Изменить пароль может только администратор.");
         }
         if self.protected {
             box_ = box_.child(Input::new(&self.passwords[0]))
@@ -489,7 +494,7 @@ impl Client {
                     true,
                     |s, w, c| s.submit(Action::Save, w, c),
                 ));
-            if self.protected {
+            if self.protected && !self.legacy {
                 box_ = box_.child(button(
                     cx,
                     "off",
@@ -657,6 +662,7 @@ impl Client {
         let id = format!(
             "{name}-{}",
             q.get("job_id")
+                .or_else(|| q.get("batch"))
                 .or_else(|| q.get("group_id"))
                 .unwrap_or(&q["id"])
         );
@@ -718,6 +724,14 @@ impl Client {
                         json!({"cmd":"delete_group","group_id":id})
                     }
                     Form::Storage => {
+                        if v["target"]["type"] == "telegram" {
+                            actions = actions.child(self.command(
+                                cx,
+                                "Копии",
+                                json!({"cmd":"telegram_list","id":id}),
+                                None,
+                            ));
+                        }
                         actions = actions.child(self.command(
                             cx,
                             "Проверить",
@@ -1042,6 +1056,35 @@ impl Render for Client {
         }
         if self.editor.is_some() {
             return root.child(body.child(self.render_editor(w, cx)));
+        }
+        if let Some(catalog) = &self.telegram {
+            let items = list(&catalog["items"]);
+            let mut rows = v_flex().gap_3().child(heading(format!(
+                "Telegram · Готовых наборов: {}",
+                items.len()
+            )));
+            for entry in items {
+                rows=rows.child(panel(cx).child(format!("{} / {} · Томов: {} · {} байт",text(&entry["folder"]),text(&entry["name"]),entry["count"],entry["bytes"]))
+                    .child(self.command(cx,"Скачать набор",json!({"cmd":"telegram_download","id":catalog["id"],"batch":entry["batch"]}),
+                        Some("Скачать все тома в папку downloads службы и проверить SHA-256?".into()))));
+            }
+            return root.child(
+                body.child(button(
+                    cx,
+                    "tg-back",
+                    "К хранилищам",
+                    false,
+                    |s, _, _| s.telegram = None,
+                ))
+                .child(
+                    div()
+                        .id("tg-backups")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(rows),
+                ),
+            );
         }
         if self.page.section() == Settings {
             body = body.child(self.settings_tabs(cx));

@@ -65,6 +65,7 @@ struct Client {
     notice: String,
     locked: bool,
     protected: bool,
+    legacy: bool,
     busy: bool,
     refreshing: bool,
     epoch: u64,
@@ -73,6 +74,7 @@ struct Client {
     table: views::Table,
     editor: Option<editor::Editor>,
     confirm: Option<(String, Value)>,
+    telegram: Option<Value>,
 }
 
 fn input(window: &mut Window, cx: &mut App, prompt: &str, secret: bool) -> Entity<InputState> {
@@ -84,8 +86,8 @@ fn input(window: &mut Window, cx: &mut App, prompt: &str, secret: bool) -> Entit
 }
 impl Client {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let enabled = password::enabled();
-        let protected = enabled.as_ref().copied().unwrap_or(true);
+        let enabled = password::protection();
+        let (protected, legacy) = enabled.as_ref().copied().unwrap_or((true, false));
         let passwords = Self::password_inputs(window, cx);
         let search = input(window, cx, "Поиск по названию", false);
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
@@ -97,6 +99,7 @@ impl Client {
             notice: enabled.err().map(|e| e.to_string()).unwrap_or_default(),
             locked: protected,
             protected,
+            legacy,
             busy: false,
             refreshing: false,
             epoch: 0,
@@ -105,24 +108,49 @@ impl Client {
             table: views::Table::default(),
             editor: None,
             confirm: None,
+            telegram: None,
         };
         if protected {
             this.passwords[0].update(cx, |v, cx| v.focus(window, cx))
         } else {
             this.refresh(cx)
         }
-        cx.spawn(async move |weak, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            if weak
-                .update(cx, |s, cx| {
-                    if s.editor.is_none() && !s.busy {
-                        s.refresh(cx)
-                    }
-                })
-                .is_err()
-            {
+        cx.spawn_in(window, async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if weak.upgrade().is_none() {
                 break;
             }
+            if native::take_lock() {
+                let _ = weak.update_in(cx, |s, w, cx| s.lock(w, cx));
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |weak, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let Ok(Some((epoch, protected))) = weak.update(cx, |s, _| {
+                (!s.locked && !(s.page == Password && s.busy)).then_some((s.epoch, s.protected))
+            }) else {
+                if weak.upgrade().is_none() {
+                    break;
+                }
+                continue;
+            };
+            let revoked = cx
+                .background_executor()
+                .spawn(async move { password::revoked(protected) })
+                .await;
+            let _ = weak.update_in(cx, |s, w, cx| {
+                if s.epoch != epoch || (s.busy && s.page == Password) {
+                    return;
+                }
+                if revoked {
+                    s.relock(w, cx);
+                } else if s.editor.is_none() && !s.busy {
+                    s.refresh(cx)
+                }
+            });
         })
         .detach();
         this
@@ -186,6 +214,7 @@ impl Client {
     }
     fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
+        self.telegram = None;
         self.table.selected = None;
         self.editor = None;
         self.confirm = None;
@@ -195,11 +224,15 @@ impl Client {
         cx.notify();
     }
     fn lock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.protected = password::enabled().unwrap_or(true);
-        if !self.protected {
+        if !self.protected && matches!(password::protection(), Ok((false, _))) {
             self.clear_passwords(w, cx);
             return;
         }
+        self.relock(w, cx)
+    }
+    fn relock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        ipc::logout();
+        self.protected = true;
         self.epoch += 1;
         self.busy = false;
         self.locked = true;
@@ -231,10 +264,14 @@ impl Client {
                 }
                 s.busy = false;
                 match result {
-                    Ok(enabled) => {
+                    Ok((enabled, session)) => {
+                        s.epoch += 1;
                         s.protected = enabled;
+                        s.legacy=enabled && session.is_none();
+                        ipc::set_session(session);
                         s.locked = false;
                         s.notice = match action {
+                            Action::Unlock if s.legacy => "Пароль 0.3.0 действует только в этом профиле. Установите общий пароль в настройках от администратора.",
                             Action::Unlock => "",
                             Action::Save => "Пароль сохранён",
                             Action::Remove => "Пароль отключён",
@@ -267,6 +304,29 @@ impl Client {
                 match result{
                     Err(e)=>s.notice=e.to_string(),
                     Ok(v)=>match cmd.as_str(){
+                        "telegram_start"|"telegram_finish"=>{
+                            if let Some(editor)=&mut s.editor{
+                                let t=&mut editor.draft["target"];
+                                if t["type"]!="telegram"{return}
+                                for k in ["api_hash","login_code","cloud_password"]{t[k]=json!("");}
+                                if cmd=="telegram_start" {
+                                    t["flow"]=v["flow"].clone();
+                                    s.notice="Введите код из Telegram и подтвердите вход.".into()
+                                }else if v["two_factor"]==true{
+                                    t["two_factor"]=json!(true);
+                                    s.notice="Введите облачный пароль Telegram.".into()
+                                }else{
+                                    t["account"]=v["account"].clone();
+                                    t["channel"]=v["channel"].clone();
+                                    t["flow"]=Value::Null;
+                                    t["two_factor"]=json!(false);
+                                    s.notice=format!("Вход выполнен. ID канала: {}. Сохраните хранилище.",text(&v["channel"]));
+                                }
+                                editor.fields.clear();
+                            }
+                        }
+                        "telegram_list"=>s.telegram=Some(v),
+                        "telegram_download"=>s.notice=format!("Набор скачан, SHA-256 проверен: {}",text(&v["path"])),
                         "get_job"=>s.edit(Form::Job,v,cx),
                         "get_notify"=>s.edit(Form::Notify,v,cx),
                         "gdrive_auth_start"=>{

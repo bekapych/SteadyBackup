@@ -3,6 +3,7 @@
 mod fs;
 pub mod gdrive;
 mod sftp;
+pub mod telegram;
 pub mod webdav;
 
 use crate::job::Destination;
@@ -19,6 +20,8 @@ pub trait Target {
     /// Имена объектов верхнего уровня.
     fn list(&mut self) -> Result<Vec<String>>;
     fn delete(&mut self, name: &str) -> Result<()>;
+    /// Подтверждение полноты набора до удаления предыдущих копий.
+    fn verify(&mut self) -> Result<()> { Ok(()) }
     /// Вызывается после успешной отправки всех файлов.
     fn finish(&mut self) -> Result<()> {
         Ok(())
@@ -41,7 +44,12 @@ pub trait Target {
 /// через раздел «Хранилища» в `data_dir`.
 pub fn open(dest: &Destination, data_dir: &Path) -> Result<Box<dyn Target>> {
     let dest = crate::resources::Resources::new(data_dir).resolve_destination(dest)?;
+    open_resolved(&dest, data_dir, None)
+}
+
+pub(crate) fn open_resolved(dest: &Destination, data_dir: &Path, batch: Option<telegram::Upload>) -> Result<Box<dyn Target>> {
     Ok(match &dest {
+        Destination::Telegram { account, folder } => Box::new(telegram::Drive::open(data_dir, *account, folder, batch)?),
         Destination::Local { path } => Box::new(FsTarget::new(path)),
         Destination::Smb { path, user, password } => {
             if let Some(user) = user.as_deref().filter(|s| !s.is_empty()) {

@@ -237,7 +237,7 @@ impl Destination {
                 protect_opt(client_secret)?;
                 protect_opt(refresh_token)
             }
-            Destination::Local { .. } | Destination::Storage { .. } => Ok(()),
+            Destination::Local { .. } | Destination::Storage { .. } | Destination::Telegram { .. } => Ok(()),
         }
     }
 
@@ -252,7 +252,7 @@ impl Destination {
                 reveal_opt(client_secret)?;
                 reveal_opt(refresh_token)
             }
-            Destination::Local { .. } | Destination::Storage { .. } => Ok(()),
+            Destination::Local { .. } | Destination::Storage { .. } | Destination::Telegram { .. } => Ok(()),
         }
     }
 
@@ -263,6 +263,7 @@ impl Destination {
             Destination::Sftp { .. } => "sftp",
             Destination::WebDav { .. } => "web_dav",
             Destination::GoogleDrive { .. } => "google_drive",
+            Destination::Telegram { .. } => "telegram",
             Destination::Storage { .. } => "storage",
         }
     }
@@ -958,6 +959,14 @@ pub enum Destination {
         /// Адрес аккаунта Google (для отображения).
         #[serde(default)]
         email: Option<String>,
+    },
+    Telegram {
+        /// Идентификатор защищённой сессии и приватного канала на компьютере службы.
+        #[serde(default)]
+        account: Uuid,
+        /// Логический путь в подписях документов.
+        #[serde(default)]
+        folder: String,
     },
     /// Ссылка на хранилище из раздела «Хранилища» + подпапка внутри него.
     Storage {

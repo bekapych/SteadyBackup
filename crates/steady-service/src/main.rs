@@ -1,3 +1,4 @@
+mod access;
 mod engine;
 mod ipc;
 #[cfg(windows)]
@@ -301,7 +302,8 @@ fn ipc_call(req: &serde_json::Value) -> Result<serde_json::Value> {
 /// Консоль — всегда; для службы/консольного режима — ещё и ежедневный файл в <data>\logs.
 fn init_logging(data_dir: &std::path::Path, to_file: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::prelude::*;
-    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+        .add_directive("grammers=off".parse().expect("фильтр журнала"));
     let console = tracing_subscriber::fmt::layer().with_filter(filter());
     if to_file {
         let appender = tracing_appender::rolling::daily(data_dir.join("logs"), "steady.log");

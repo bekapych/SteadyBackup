@@ -116,6 +116,11 @@ pub fn run_job(ctx: &RunContext, job: &Job) -> Result<RunReport> {
     // Что отправляем: тома архивов или каталоги целиком.
     let mut pack_warnings = Vec::new();
     let mut payload: Vec<(PathBuf, String)> = Vec::new();
+    let resources = crate::resources::Resources::new(&ctx.data_dir);
+    // Используем один снимок назначений: при изменении хранилища во время
+    // упаковки нельзя отправить незашифрованные данные в Telegram.
+    let destinations: Vec<_> = job.destinations.iter().map(|d| resources.resolve_destination(d)).collect();
+    let mut encrypted = false;
     if job.archive.enabled {
         let sz = archive::find_7zip(ctx.seven_zip.as_deref())?;
         // Архив пишется рядом со staging и в худшем случае сопоставим с ним по размеру.
@@ -126,6 +131,11 @@ pub fn run_job(ctx: &RunContext, job: &Job) -> Result<RunReport> {
             opts.level = 0;
         }
         opts.password = crate::secret::reveal_opt(opts.password.as_deref())?;
+        encrypted = opts.password.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if encrypted && destinations.iter().any(|d| matches!(d, Ok(crate::Destination::Telegram { .. }))) {
+            opts.encrypt_headers = true;
+            destination::telegram::limit_volume(&mut opts.volume_size);
+        }
         for (dir, name) in &units {
             ctx.cancel.check()?;
             let what = if units.len() > 1 { format!("упаковка 7-Zip {name}") } else { "упаковка 7-Zip".to_string() };
@@ -154,9 +164,15 @@ pub fn run_job(ctx: &RunContext, job: &Job) -> Result<RunReport> {
     let mut errors = Vec::new();
     let mut dest_warnings = Vec::new();
     let mut ok = 0;
-    for dest in &job.destinations {
+    for dest in destinations {
         ctx.cancel.check()?;
         let res = (|| -> Result<()> {
+            let dest = dest?;
+            let batch = if matches!(dest, crate::Destination::Telegram { .. }) {
+                anyhow::ensure!(encrypted, "Telegram: требуется архив 7-Zip с паролем");
+                Some(destination::telegram::Upload::new(payload.len())?)
+            } else { None };
+            let open = || destination::open_resolved(&dest, &ctx.data_dir, batch.clone());
             // Обрыв соединения (SFTP, WebDAV) портит сеанс: после ошибки назначение открывается заново.
             let mut target: Option<Box<dyn Target>> = None;
             let mut first_open = true;
@@ -167,7 +183,7 @@ pub fn run_job(ctx: &RunContext, job: &Job) -> Result<RunReport> {
                     let t = match &mut target {
                         Some(t) => t,
                         None => {
-                            let t = destination::open(dest, &ctx.data_dir)?;
+                            let t = open()?;
                             if first_open {
                                 dest_warnings.extend(t.warnings());
                                 first_open = false;
@@ -186,8 +202,9 @@ pub fn run_job(ctx: &RunContext, job: &Job) -> Result<RunReport> {
             }
             let mut t = match target {
                 Some(t) => t,
-                None => destination::open(dest, &ctx.data_dir)?,
+                None => open()?,
             };
+            t.verify()?;
             if job.retention.rotates() {
                 rotate(t.as_mut(), &safe_name(&job.name), &job.retention, chrono::Local::now())?;
             }
@@ -320,7 +337,7 @@ fn parse_set(job: &str, name: &str) -> Option<(String, BackupKind)> {
     if rest.len() < 15 {
         return None;
     }
-    let (stamp, tail) = rest.split_at(15);
+    let (stamp, tail) = rest.split_at_checked(15)?;
     if !stamp.chars().enumerate().all(|(i, c)| if i == 8 { c == '_' } else { c.is_ascii_digit() }) {
         return None;
     }

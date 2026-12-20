@@ -14,6 +14,14 @@ pub const SOURCES: &[&str] = &[
     "ssh_files",
 ];
 pub const TARGETS: &[&str] = &["local", "smb", "sftp", "web_dav", "google_drive", "storage"];
+pub const STORAGE_TYPES: &[&str] = &[
+    "local",
+    "smb",
+    "sftp",
+    "web_dav",
+    "google_drive",
+    "telegram",
+];
 pub const CONNECTIONS: &[&str] = &[
     "ms_sql",
     "postgresql",
@@ -89,6 +97,9 @@ pub fn template(area: &str, kind: &str) -> Value {
         ("target", "smb") => json!({"path":"","user":null,"password":null}),
         ("target", "local") => json!({"path":""}),
         ("target", "storage") => json!({"storage":"","folder":""}),
+        ("target", "telegram") => {
+            json!({"account":NIL,"folder":"","phone":"","api_id":0,"api_hash":"","channel":"","flow":null,"login_code":"","two_factor":false,"cloud_password":""})
+        }
         ("target", "sftp") => {
             json!({"host":"","port":22,"user":"","password":null,"key_file":null,"key_passphrase":null,"host_key":null,"path":"","post_command":null})
         }
@@ -214,7 +225,14 @@ impl Form {
                 let jobs = v["jobs"].take();
                 json!({"cmd":"save_group","group":v,"jobs":jobs})
             }
-            Self::Storage => json!({"cmd":"save_storage","storage":v}),
+            Self::Storage => {
+                if v["target"]["type"] == "telegram" {
+                    let t = &v["target"];
+                    v["target"] =
+                        json!({"type":"telegram","account":t["account"],"folder":t["folder"]});
+                }
+                json!({"cmd":"save_storage","storage":v})
+            }
             Self::Connection => json!({"cmd":"save_connection","connection":v}),
             Self::Notify => json!({"cmd":"save_notify","settings":v}),
             Self::Update => json!({"cmd":"save_update_settings","settings":v}),
@@ -226,6 +244,18 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn telegram_login_fields_are_never_saved() {
+        let mut v = Form::Storage.edit(json!({"name":"TG","target":{"type":"telegram"}}));
+        v["target"]["api_hash"] = json!("temporary");
+        v["target"]["login_code"] = json!("temporary");
+        let q = Form::Storage.save(v);
+        assert_eq!(
+            q["storage"]["target"],
+            json!({"type":"telegram","account":NIL,"folder":""})
+        );
+        serde_json::from_value::<steady_core::resources::Storage>(q["storage"].clone()).unwrap();
+    }
     #[test]
     fn templates_match_service() {
         for source in SOURCES {

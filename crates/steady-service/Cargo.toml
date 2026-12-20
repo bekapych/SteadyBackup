@@ -9,6 +9,8 @@ name = "steady"
 path = "src/main.rs"
 
 [dependencies]
+argon2.workspace = true
+rand_core.workspace = true
 steady-core = { path = "../steady-core" }
 anyhow.workspace = true
 serde.workspace = true

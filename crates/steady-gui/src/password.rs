@@ -1,5 +1,8 @@
 use anyhow::{bail, ensure, Result};
-use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+#[cfg(test)]
+use argon2::{password_hash::SaltString, PasswordHasher};
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
+#[cfg(test)]
 use rand_core::OsRng;
 use windows_sys::Win32::Security::Credentials::*;
 
@@ -21,6 +24,7 @@ fn verify(record: &str, password: &str) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Неверный пароль"))
 }
 
+#[cfg(test)]
 fn change(
     record: Option<&str>,
     current: &str,
@@ -70,6 +74,7 @@ fn load(target: &str) -> Result<Option<String>> {
     }
 }
 
+#[cfg(test)]
 fn store(target: &str, record: Option<String>) -> Result<()> {
     let mut name: Vec<_> = target.encode_utf16().chain([0]).collect();
     // Указатели принадлежат локальным буферам, WinAPI копирует данные синхронно.
@@ -96,8 +101,31 @@ fn store(target: &str, record: Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn enabled() -> Result<bool> {
-    Ok(load(TARGET)?.is_some())
+pub fn protection() -> Result<(bool, bool)> {
+    let status = status()?;
+    let legacy = status["configured"] != true && load(TARGET)?.is_some();
+    Ok((status["enabled"] == true || legacy, legacy))
+}
+
+fn status() -> Result<serde_json::Value> {
+    let v = crate::ipc::call(serde_json::json!({"cmd":"auth_status"}))?;
+    ensure!(
+        v["enabled"].is_boolean() && v["configured"].is_boolean(),
+        "Обновите службу SteadyBackup"
+    );
+    Ok(v)
+}
+
+pub fn revoked(protected: bool) -> bool {
+    status()
+        .map(|v| {
+            if v["enabled"] == true {
+                v["valid"] != true
+            } else {
+                protected && v["configured"] == true
+            }
+        })
+        .unwrap_or(true)
 }
 
 #[derive(Clone, Copy)]
@@ -107,25 +135,33 @@ pub enum Action {
     Remove,
 }
 
-pub fn apply(action: Action, fields: [String; 3]) -> Result<bool> {
+pub fn apply(action: Action, fields: [String; 3]) -> Result<(bool, Option<String>)> {
     let [current, password, confirm] = fields;
-    let old = load(TARGET)?;
-    if matches!(action, Action::Unlock) {
-        verify(
-            old.as_deref()
-                .ok_or_else(|| anyhow::anyhow!("Запись изменена. Перезапустите программу."))?,
-            &current,
-        )?;
-        return Ok(true);
+    let state = status()?;
+    if state["configured"] != true {
+        if let Some(old) = load(TARGET)? {
+            verify(&old, &current)?;
+            if matches!(action, Action::Unlock) {
+                return Ok((true, None));
+            }
+        }
     }
-    let next = change(
-        old.as_deref(),
-        &current,
-        matches!(action, Action::Save).then_some((&password, &confirm)),
-    )?;
-    let enabled = next.is_some();
-    store(TARGET, next)?;
-    Ok(enabled)
+    use serde_json::json;
+    let q = match action {
+        Action::Unlock if state["enabled"] != true => return Ok((false, None)),
+        Action::Unlock => json!({"cmd":"auth_login","password":current}),
+        Action::Save => {
+            ensure!(password == confirm, "Пароли не совпадают");
+            json!({"cmd":"auth_change","password":current,"new_password":password})
+        }
+        Action::Remove if state["enabled"] != true => bail!("Сначала установите общий пароль"),
+        Action::Remove => json!({"cmd":"auth_change","password":current,"remove":true}),
+    };
+    let reply = crate::ipc::call(q)?;
+    Ok((
+        reply["enabled"] == true,
+        reply["session"].as_str().map(String::from),
+    ))
 }
 
 #[cfg(test)]

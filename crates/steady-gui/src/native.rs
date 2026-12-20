@@ -9,6 +9,10 @@ use windows_sys::Win32::{
 };
 
 static MAIN: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+static LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn take_lock() -> bool {
+    LOCK.swap(false, Ordering::AcqRel)
+}
 const OPEN: u32 = WM_APP + 10;
 const ICON: u32 = WM_APP + 11;
 fn wide(s: &str) -> Vec<u16> {
@@ -35,6 +39,15 @@ pub fn elevate() -> bool {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_WTSSESSION_CHANGE
+        && matches!(
+            w as u32,
+            WTS_REMOTE_DISCONNECT | WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT
+        )
+    {
+        LOCK.store(true, Ordering::Release);
+        return 0;
+    }
     if msg == OPEN || (msg == ICON && matches!(l as u32, WM_LBUTTONUP | WM_RBUTTONUP)) {
         let main = MAIN.load(Ordering::Acquire);
         if !main.is_null() {
@@ -111,6 +124,7 @@ impl Tray {
             }
             let icon = app_icon();
             let tray = Self(hwnd, icon);
+            windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, 0);
             let mut data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -142,6 +156,7 @@ impl Drop for Tray {
             ..Default::default()
         };
         unsafe {
+            windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(self.0);
             Shell_NotifyIconW(NIM_DELETE, &data);
             DestroyWindow(self.0);
             if !self.1.is_null() {
