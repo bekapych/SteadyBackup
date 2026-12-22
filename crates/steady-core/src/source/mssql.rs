@@ -54,7 +54,7 @@ pub fn prepare(p: &MsSqlParams, staging: &Path) -> Result<Prepared> {
 
     let mut databases: Vec<String> = p.databases.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     if databases.is_empty() {
-        databases = parse_names(&sqlcmd_output(p, &["-h", "-1", "-W", "-f", "65001"], &auto_list_sql(sql_kind))?);
+        databases = parse_names(&sqlcmd_output(p, &["-h", "-1", "-W"], &auto_list_sql(sql_kind))?);
         if databases.is_empty() {
             bail!("MSSQL: на сервере нет пользовательских баз для копирования");
         }
@@ -210,10 +210,10 @@ pub fn list_databases(server: &str, user: Option<&str>, password: Option<&str>, 
         force_full: false,
         attempts: 1,
     };
-    // -h -1: без заголовка, -W: без хвостовых пробелов, -f 65001: вывод в UTF-8 (имена баз на кириллице).
+    // -h -1: без заголовка, -W: без хвостовых пробелов.
     let out = sqlcmd_output(
         &p,
-        &["-h", "-1", "-W", "-f", "65001"],
+        &["-h", "-1", "-W"],
         "SET NOCOUNT ON; SELECT name FROM sys.databases WHERE name <> 'tempdb' AND state_desc = 'ONLINE' ORDER BY name",
     )?;
     Ok(parse_names(&out))
@@ -235,7 +235,7 @@ fn sqlcmd(p: &MsSqlParams, sql: &str) -> Result<()> {
 
 fn sqlcmd_output(p: &MsSqlParams, extra: &[&str], sql: &str) -> Result<Vec<u8>> {
     let mut cmd = Command::new(find_sqlcmd()?);
-    cmd.args(["-S", p.server, "-b", "-r", "1"]).args(extra).args(["-Q", sql]);
+    cmd.args(["-S", p.server, "-b", "-r", "1", "-f", "65001"]).args(extra).args(["-Q", sql]);
     match p.user.filter(|s| !s.is_empty()) {
         Some(u) => {
             cmd.args(["-U", u]);
@@ -252,13 +252,25 @@ fn sqlcmd_output(p: &MsSqlParams, extra: &[&str], sql: &str) -> Result<Vec<u8>> 
     // может висеть бесконечно.
     let out = crate::process::run(cmd, p.timeout, "MSSQL: sqlcmd")?;
     if !out.status.success() {
-        bail!(
-            "MSSQL: {}{}",
-            String::from_utf8_lossy(&out.stdout).trim(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("MSSQL: {}", sqlcmd_error(&out.stdout, &out.stderr));
     }
     Ok(out.stdout)
+}
+
+fn sqlcmd_error(stdout: &[u8], stderr: &[u8]) -> String {
+    // Некоторые версии sqlcmd пишут диагностику в OEM даже при -f 65001.
+    let mut lines = Vec::new();
+    for bytes in [stdout, stderr] {
+        let decoded = match std::str::from_utf8(bytes) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => encoding_rs::IBM866.decode(bytes).0,
+        };
+        let message = decoded.trim_start_matches('\u{feff}').trim();
+        if !message.is_empty() {
+            lines.push(message.to_owned());
+        }
+    }
+    lines.join("\n")
 }
 
 fn quote_ident(s: &str) -> String {
@@ -272,6 +284,16 @@ fn quote_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlcmd_russian_diagnostics() {
+        let msg = "Сообщение 3201: Не удаётся найти указанный путь.";
+        let (oem, _, errors) = encoding_rs::IBM866.encode(msg);
+        assert!(!errors);
+        assert_eq!(sqlcmd_error(&[], &oem), msg);
+        assert_eq!(sqlcmd_error("\u{feff}Ошибка\r\n".as_bytes(), msg.as_bytes()), format!("Ошибка\n{msg}"));
+        assert_eq!(sqlcmd_error(msg.as_bytes(), &[]), msg);
+    }
 
     #[test]
     fn names_from_sqlcmd_output() {
