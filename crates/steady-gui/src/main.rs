@@ -310,6 +310,7 @@ impl Client {
             return;
         }
         let cmd = text(&q["cmd"]).to_owned();
+        let sftp_probe = editor::SftpProbe::new(&q["storage"]["target"]);
         self.busy = true;
         self.notice.clear();
         self.confirm = None;
@@ -386,7 +387,25 @@ impl Client {
                                 s.notice="Вход выполнен. Сохраните хранилище.".into()
                             }
                         }
-                        "test_storage"|"list_databases"|"list_vms"|"check_ssh_paths"|"telegram_chats"|"find1c"|"list_its_configurations"=>s.notice=v.to_string(),
+                        "list_databases" => {
+                            if let Some(editor) = &mut s.editor {
+                                editor.databases = list(&v).iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                                if editor.databases.is_empty() {
+                                    s.notice = "Сервер не вернул ни одной базы".into();
+                                }
+                            }
+                        }
+                        "test_storage" if sftp_probe.is_some() => {
+                            let filled = s.editor.as_mut().zip(sftp_probe.as_ref()).is_some_and(
+                                |(editor, probe)| editor.fill_sftp_key(probe, text(&v["host_key"]), cx)
+                            );
+                            s.notice = if filled {
+                                "Подключение успешно. Отпечаток SSH заполнен. Сверьте его с ключом сервера и нажмите «Сохранить»."
+                            } else {
+                                "Подключение успешно. Отпечаток SSH не заполнен автоматически. Проверьте параметры и повторите проверку."
+                            }.into();
+                        }
+                        "test_storage"|"list_vms"|"check_ssh_paths"|"telegram_chats"|"find1c"|"list_its_configurations"=>s.notice=v.to_string(),
                         "test_notify"=>s.notice="Сообщение отправлено".into(),
                         _=>{
                             if cmd.starts_with("save_"){s.editor=None}
@@ -402,6 +421,9 @@ impl Client {
     fn edit(&mut self, form: Form, value: Value, cx: &mut Context<Self>) {
         self.notice.clear();
         self.editor = Some(editor::Editor {
+            advanced: form == Form::Job && value["id"].is_string() && value["id"] != NIL,
+            step: Default::default(),
+            databases: Vec::new(),
             qr: None,
             form,
             draft: form.edit(value),

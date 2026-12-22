@@ -993,6 +993,13 @@ impl Render for Client {
                     .child(format!("Версия {}", env!("CARGO_PKG_VERSION"))),
             );
         root = root.child(nav);
+        if let Some(editor) = self.editor.as_ref().filter(|e| e.form == Form::Job) {
+            title = if editor.draft["id"] == NIL {
+                "Новое задание"
+            } else {
+                "Редактирование задания"
+            };
+        }
         let mut head = h_flex().gap_3().child(
             div()
                 .flex_1()

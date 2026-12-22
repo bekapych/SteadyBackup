@@ -1,9 +1,104 @@
 use super::*;
 use anyhow::{ensure, Context as _, Result};
+use gpui_component::{
+    button::Button,
+    checkbox::Checkbox,
+    menu::{DropdownMenu, PopupMenuItem},
+    Disableable,
+};
 use std::collections::HashMap;
 use views::{button, panel};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Step {
+    #[default]
+    Source,
+    Destination,
+    Archive,
+    Schedule,
+}
+
+impl Step {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Source => "Источник",
+            Self::Destination => "Куда сохранять",
+            Self::Archive => "Архив и хранение",
+            Self::Schedule => "Запуск",
+        }
+    }
+}
+
+fn job_steps(job: &Value) -> &'static [Step] {
+    use Step::*;
+    match text(&job["source"]["type"]) {
+        "one_c_update" | "one_c_download" => &[Source, Schedule],
+        _ => &[Source, Destination, Archive, Schedule],
+    }
+}
+
+fn field_step(key: &str) -> Step {
+    match key {
+        "name" | "source" => Step::Source,
+        "destinations" => Step::Destination,
+        "archive" | "retention" => Step::Archive,
+        _ => Step::Schedule,
+    }
+}
+
+fn toggle_choice(values: &mut Value, choice: &str) {
+    if let Some(items) = values.as_array_mut() {
+        if items.iter().any(|v| v == choice) {
+            items.retain(|v| v != choice);
+        } else {
+            items.push(json!(choice));
+        }
+    }
+}
+
+fn job_issue(job: &Value) -> Option<(Step, &'static str)> {
+    let src = &job["source"];
+    if text(&job["name"]).trim().is_empty() {
+        return Some((Step::Source, "Введите название задания"));
+    }
+    if src["type"] == "files" && list(&src["paths"]).is_empty() {
+        return Some((Step::Source, "Укажите файлы или папки для копирования"));
+    }
+    if src["type"] == "ms_sql" {
+        if text(&src["connection"]).is_empty() && text(&src["server"]).trim().is_empty() {
+            return Some((Step::Source, "Укажите SQL Server или выберите подключение"));
+        }
+        if text(&src["backup_dir"]).trim().is_empty() {
+            return Some((Step::Source, "Укажите временную папку для копий SQL Server"));
+        }
+    }
+    if job_steps(job).contains(&Step::Destination) {
+        let targets = list(&job["destinations"]);
+        if targets.is_empty() {
+            return Some((Step::Destination, "Добавьте назначение"));
+        }
+        for target in targets {
+            match text(&target["type"]) {
+                "local" | "smb" if text(&target["path"]).trim().is_empty() => {
+                    return Some((Step::Destination, "Укажите папку назначения"))
+                }
+                "storage" if text(&target["storage"]).is_empty() => {
+                    return Some((Step::Destination, "Выберите хранилище"))
+                }
+                _ => {}
+            }
+        }
+    }
+    if job["schedule"]["type"] == "weekly" && list(&job["schedule"]["days"]).is_empty() {
+        return Some((Step::Schedule, "Выберите хотя бы один день недели"));
+    }
+    None
+}
+
 pub struct Editor {
+    pub advanced: bool,
+    pub step: Step,
+    pub databases: Vec<String>,
     pub qr: Option<Value>,
     pub form: Form,
     pub draft: Value,
@@ -129,7 +224,50 @@ fn parse(old: &Value, k: &str, s: &str) -> Result<Value> {
     }
     Ok(json!(s))
 }
+#[derive(PartialEq)]
+pub(super) struct SftpProbe {
+    host: String,
+    port: u64,
+}
+
+impl SftpProbe {
+    pub(super) fn new(target: &Value) -> Option<Self> {
+        if target["type"] != "sftp" || !text(&target["host_key"]).is_empty() {
+            return None;
+        }
+        Some(Self {
+            host: target["host"].as_str()?.to_owned(),
+            port: target["port"].as_u64()?,
+        })
+    }
+
+    fn apply(&self, target: &mut Value, key: &str) -> bool {
+        let Some(hash) = key.strip_prefix("SHA256:") else {
+            return false;
+        };
+        if hash.len() != 43
+            || !hash.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            || Self::new(target).as_ref() != Some(self)
+        {
+            return false;
+        }
+        target["host_key"] = json!(key);
+        true
+    }
+}
+
 impl Editor {
+    pub(super) fn fill_sftp_key(&mut self, probe: &SftpProbe, key: &str, cx: &App) -> bool {
+        // Пока служба подключалась, пользователь мог изменить сервер, порт или отпечаток.
+        if self.form != Form::Storage || self.capture(cx).is_err()
+            || !probe.apply(&mut self.draft["target"], key)
+        {
+            return false;
+        }
+        self.fields.remove("/target/host_key");
+        true
+    }
+
     fn capture(&mut self, cx: &App) -> Result<()> {
         let mut v = self.draft.clone();
         for (path, field) in &self.fields {
@@ -181,6 +319,102 @@ fn mutate(s: &mut Client, cx: &mut Context<Client>, f: impl FnOnce(&mut Value)) 
         s.notice.clear()
     }
 }
+fn set_field(v: &mut Value, path: &str, value: Value) {
+    let Some(field) = v.pointer_mut(path) else {
+        return;
+    };
+    let server_changed = path == "/source/server_base";
+    let server_enabled = server_changed && value == true;
+    *field = value;
+    if v["source"]["type"] == "one_c" {
+        let src = &mut v["source"];
+        if server_enabled {
+            src["mode"] = json!("dump_dt");
+        }
+        if src["mode"] == "copy_file" {
+            src["sessions"]["block"] = json!(false);
+        }
+        if src["sessions"]["block"] != true || server_changed {
+            src["sessions"]["terminate"] = json!(false);
+            src["sessions"]["deny_scheduled"] = json!(false);
+        }
+    }
+}
+
+fn choose_value(draft: &mut Value, path: &str, value: Value) {
+    if draft.pointer(path) == Some(&value) {
+        return;
+    }
+    let Some(parent) = path.strip_suffix("/type") else {
+        return set_field(draft, path, value);
+    };
+    let area = match parent {
+        "/schedule" => "schedule",
+        "/source" => "source",
+        "" => "connection",
+        _ => "target",
+    };
+    if let Some(field) = draft.pointer_mut(parent) {
+        let mut next = template(area, text(&value));
+        if area == "connection" {
+            next["name"] = field["name"].clone();
+            next["id"] = field["id"].clone();
+        }
+        *field = next;
+    }
+}
+
+fn dropdown(
+    cx: &Context<Client>,
+    path: &str,
+    current: &Value,
+    choices: Vec<(String, Value)>,
+    busy: bool,
+) -> impl IntoElement {
+    let selected = choices.iter().position(|(_, v)| v == current);
+    let title = selected.map(|i| choices[i].0.clone()).unwrap_or_else(|| {
+        if current.is_null() || current == "" {
+            "Выберите…".into()
+        } else {
+            "Значение недоступно".into()
+        }
+    });
+    let path = path.to_owned();
+    let client = cx.weak_entity();
+    Button::new(SharedString::from(format!("choice-{path}")))
+        .label(title)
+        .dropdown_caret(true)
+        .disabled(busy)
+        .w_full()
+        .justify_between()
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.min_w(px(260.)).max_h(px(320.)).scrollable(true);
+            for (i, (name, value)) in choices.iter().enumerate() {
+                let active = Some(i) == selected;
+                let client = client.clone();
+                let path = path.clone();
+                let value = value.clone();
+                menu = menu.item(PopupMenuItem::new(name.clone()).checked(active).on_click(
+                    move |_, _, cx| {
+                        let _ = client.update(cx, |s, cx| {
+                            if s.busy || active {
+                                return;
+                            }
+                            mutate(s, cx, |v| choose_value(v, &path, value.clone()));
+                            if matches!(path.as_str(), "/source/type" | "/source/connection") {
+                                if let Some(editor) = &mut s.editor {
+                                    editor.databases.clear();
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            menu
+        })
+}
+
 fn set(
     cx: &Context<Client>,
     path: &str,
@@ -194,29 +428,29 @@ fn set(
         format!("set-{path}-{title}"),
         title.to_owned(),
         selected,
-        move |s, _, c| {
-            mutate(s, c, |v| {
-                if let Some(field) = v.pointer_mut(&path) {
-                    *field = value.clone();
-                    if v["source"]["type"] == "one_c" {
-                        let src = &mut v["source"];
-                        if path == "/source/server_base" && value == true {
-                            src["mode"] = json!("dump_dt")
-                        }
-                        if src["mode"] == "copy_file" {
-                            src["sessions"]["block"] = json!(false)
-                        }
-                        if src["sessions"]["block"] != true || path == "/source/server_base" {
-                            src["sessions"]["terminate"] = json!(false);
-                            src["sessions"]["deny_scheduled"] = json!(false);
-                        }
-                    }
-                }
-            })
-        },
+        move |s, _, c| mutate(s, c, |v| set_field(v, &path, value.clone())),
     )
 }
 impl Client {
+    fn go_to_step(&mut self, step: Step, forward: bool, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.editor else { return };
+        if let Err(err) = e.capture(cx) {
+            self.notice = err.to_string();
+            return;
+        }
+        if forward {
+            if let Some((invalid, message)) = job_issue(&e.draft) {
+                if invalid == e.step {
+                    self.notice = message.into();
+                    return;
+                }
+            }
+        }
+        e.fields.clear();
+        e.step = step;
+        self.notice.clear();
+    }
+
     fn choose_path(&mut self, ptr: String, directory: bool, cx: &mut Context<Self>) {
         let multiple = ptr.ends_with("/paths");
         let result = cx.prompt_for_paths(PathPromptOptions {
@@ -263,7 +497,60 @@ impl Client {
             return col;
         };
         let mut keys: Vec<_> = map.keys().map(String::as_str).collect();
+        let editor = self.editor.as_ref().expect("редактор открыт");
+        let job = editor.form == Form::Job;
+        let files = path == "/source" && data["type"] == "files";
+        let advanced = editor.advanced;
+        if files && !advanced {
+            keys.retain(|&key| matches!(key, "type" | "paths" | "kind" | "full_every" | "vss"));
+        }
+        if files && data["kind"] == "full" {
+            keys.retain(|&key| key != "full_every");
+        }
+        if job && path.is_empty() {
+            keys.retain(|key| field_step(key) == editor.step);
+            if data["schedule"]["type"] == "manual" {
+                keys.retain(|&key| key != "run_missed");
+            }
+            if list(&self.data.groups).is_empty() && data["group"].is_null() {
+                keys.retain(|&key| key != "group");
+            }
+        }
+        if job
+            && path == "/source"
+            && list(&self.data.connections).is_empty()
+            && data["connection"].is_null()
+        {
+            keys.retain(|&key| key != "connection");
+        }
+        let sql = path == "/source" && data["type"] == "ms_sql";
+        if sql {
+            keys.retain(|&key| match key {
+                "database" => !text(&data[key]).is_empty(),
+                "server" | "user" | "password" => text(&data["connection"]).is_empty(),
+                _ => true,
+            });
+        }
+        if job && path == "/archive" && data["enabled"] == false {
+            keys.retain(|&key| key == "enabled");
+        }
+        if job && path == "/source/date_filter" {
+            keys.retain(|&key| match key {
+                "within_hours" => data["mode"] == "within",
+                "since" => data["mode"] == "since",
+                "field" => data["mode"] != "all",
+                _ => true,
+            });
+        }
         keys.sort_by_key(|k| match *k {
+            "connection" if sql => 2,
+            "server" if sql => 3,
+            "user" if sql => 4,
+            "password" if sql => 5,
+            "databases" | "database" if sql => 6,
+            "backup_dir" if sql => 7,
+            "kind" if sql => 8,
+            "mode" if path == "/source/date_filter" => 1,
             "server_base" => 2,
             "ib_path" => 3,
             "mode" if data["type"] == "one_c" => 4,
@@ -285,7 +572,8 @@ impl Client {
             if path == "/target" && data["type"] == "telegram" {
                 let pending = !data["flow"].is_null();
                 if matches!(k, "flow" | "two_factor" | "account")
-                    || (matches!(k, "api_id" | "api_hash") && self.data.status["telegram_app"] == true)
+                    || (matches!(k, "api_id" | "api_hash")
+                        && self.data.status["telegram_app"] == true)
                     || (matches!(k, "api_id" | "api_hash" | "phone" | "channel") && pending)
                     || (k == "login_code" && (!pending || data["two_factor"] == true))
                     || (k == "cloud_password" && data["two_factor"] != true)
@@ -318,6 +606,20 @@ impl Client {
             let val = &data[k];
             let p = format!("{path}/{k}");
             let title = match (k, path) {
+                ("name", "") if job => "Название задания",
+                ("attempts", "") if job => "Попыток на шаг (0 — по умолчанию)",
+                ("restarts", "") if job => "Перезапуски при ошибке (0 — не перезапускать)",
+                ("type", "/source") => "Что нужно сделать?",
+                ("type", "/schedule") => "Когда запускать?",
+                ("enabled", "/archive") => "Создавать архив 7-Zip",
+                ("enabled", "") if job => "Задание включено",
+                ("retention", "") => "Сколько копий хранить",
+                ("paths", "/source") if data["type"] == "files" => "Файлы и папки для копирования",
+                ("user", _) if sql => "Логин SQL Server (пусто — вход через Windows)",
+                ("backup_dir", _) if sql => "Временная папка на SQL Server",
+                ("days", "/schedule") if data["type"] == "weekly" => "Дни недели",
+                ("days", "/schedule") => "Числа месяца (1–31)",
+                ("times", "/schedule") => "Время запуска (чч:мм, по одному на строку)",
                 ("api_id", "/target") => "API ID (my.telegram.org)",
                 ("api_hash", "/target") => "API Hash",
                 ("channel", "/target") => {
@@ -340,52 +642,35 @@ impl Client {
                 .child(title.to_owned());
             let mut row = v_flex().gap_2().flex_shrink_0().child(header);
             let opts = options(path, k, data);
-            if k == "server_base" {
-                row = row.child(
-                    h_flex()
-                        .gap_2()
-                        .child(set(cx, &p, "Файловая", json!(false), !server))
-                        .child(set(cx, &p, "Клиент-серверная", json!(true), server)),
-                );
-            } else if !opts.is_empty() {
-                let mut choices = h_flex().gap_1().flex_wrap();
-                for &option in opts {
-                    if k == "type" {
-                        let area = match path {
-                            "/schedule" => "schedule",
-                            "/source" => "source",
-                            "" => "connection",
-                            _ => "target",
-                        };
-                        let selected = val == option;
-                        let ptr = path.to_owned();
-                        choices = choices.child(button(
-                            cx,
-                            format!("{p}-{option}"),
-                            label(option).to_owned(),
-                            selected,
-                            move |s, _, c| {
-                                if selected {
-                                    return;
-                                }
-                                mutate(s, c, |v| {
-                                    if let Some(field) = v.pointer_mut(&ptr) {
-                                        let mut next = template(area, option);
-                                        if area == "connection" {
-                                            next["name"] = field["name"].clone();
-                                            next["id"] = field["id"].clone()
-                                        }
-                                        *field = next;
-                                    }
-                                })
-                            },
-                        ))
-                    } else {
-                        choices =
-                            choices.child(set(cx, &p, label(option), json!(option), val == option))
-                    }
+            if k == "days" && path == "/schedule" && data["type"] == "weekly" {
+                let mut days = h_flex().gap_1().flex_wrap();
+                for (day, title) in [
+                    ("Mon", "Пн"),
+                    ("Tue", "Вт"),
+                    ("Wed", "Ср"),
+                    ("Thu", "Чт"),
+                    ("Fri", "Пт"),
+                    ("Sat", "Сб"),
+                    ("Sun", "Вс"),
+                ] {
+                    let mut next = val.clone();
+                    let selected = list(val).iter().any(|v| v == day);
+                    toggle_choice(&mut next, day);
+                    days = days.child(set(cx, &p, title, next, selected));
                 }
-                row = row.child(choices)
+                row = row.child(days);
+            } else if k == "server_base" || !opts.is_empty() {
+                let choices = if k == "server_base" {
+                    vec![
+                        ("Файловая".into(), json!(false)),
+                        ("Клиент-серверная".into(), json!(true)),
+                    ]
+                } else {
+                    opts.iter()
+                        .map(|&opt| (label(opt).to_owned(), json!(opt)))
+                        .collect()
+                };
+                row = row.child(dropdown(cx, &p, val, choices, self.busy));
             } else if matches!(k, "ssh" | "proxy")
                 || (path.is_empty() && matches!(k, "email" | "telegram"))
             {
@@ -429,7 +714,11 @@ impl Client {
                 row = row.child(button(
                     cx,
                     format!("append-{p}"),
-                    "+ Добавить",
+                    if k == "destinations" {
+                        "+ Добавить назначение"
+                    } else {
+                        "+ Добавить"
+                    },
                     false,
                     move |s, _, c| {
                         mutate(s, c, |v| {
@@ -464,25 +753,31 @@ impl Client {
                     "connection" => &self.data.connections,
                     _ => &self.data.groups,
                 };
-                let mut choices = h_flex().gap_1().flex_wrap();
+                let mut choices = Vec::new();
                 if k != "storage" {
-                    choices = choices.child(set(cx, &p, "Без привязки", Value::Null, val.is_null()))
+                    choices.push(("Без привязки".into(), Value::Null));
                 }
                 for choice in list(values) {
-                    choices = choices.child(set(
-                        cx,
-                        &p,
-                        text(&choice["name"]),
-                        choice["id"].clone(),
-                        choice["id"] == *val,
-                    ))
+                    choices.push((text(&choice["name"]).to_owned(), choice["id"].clone()));
                 }
-                row = row.child(choices)
+                if choices.is_empty() {
+                    row = row.child("Сначала добавьте хранилище в разделе «Хранилища».");
+                } else {
+                    row = row.child(dropdown(cx, &p, val, choices, self.busy));
+                }
             } else if let Some(b) = val.as_bool() {
-                row = h_flex()
-                    .gap_2()
-                    .child(set(cx, &p, if b { "✓ Да" } else { "Нет" }, json!(!b), b))
-                    .child(title.to_owned())
+                row = h_flex().flex_shrink_0().child(
+                    Checkbox::new(SharedString::from(format!("check-{p}")))
+                        .label(title.to_owned())
+                        .checked(b)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |s, checked: &bool, _, cx| {
+                            if !s.busy {
+                                mutate(s, cx, |v| set_field(v, &p, json!(*checked)));
+                                cx.notify();
+                            }
+                        })),
+                )
             } else {
                 let hidden = secret(k);
                 let saved = hidden && !text(val).is_empty();
@@ -573,6 +868,54 @@ impl Client {
                 }
                 row = row.child(controls)
             }
+            if k == "databases" && matches!(text(&data["type"]), "ms_sql" | "postgresql" | "mysql")
+            {
+                let mut choices = h_flex().gap_1().flex_wrap().child(button(
+                    cx,
+                    "list_databases",
+                    "Загрузить список баз",
+                    false,
+                    |s, _, cx| s.send_editor("list_databases", cx),
+                ));
+                for (i, name) in self
+                    .editor
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|e| &e.databases)
+                    .enumerate()
+                {
+                    let name = name.clone();
+                    let selected = list(val).iter().any(|v| v == &name);
+                    choices = choices.child(button(
+                        cx,
+                        format!("db-{i}"),
+                        name.clone(),
+                        selected,
+                        move |s, _, cx| {
+                            mutate(s, cx, |v| {
+                                toggle_choice(&mut v["source"]["databases"], &name);
+                            });
+                        },
+                    ));
+                }
+                row = row.child(choices);
+            }
+            let hint = match (path, k) {
+                ("/source", "backup_dir") if sql => Some(r"Создайте папку заранее. SQL Server должен записывать в неё, а служба SteadyBackup — читать и удалять файлы. Для разных компьютеров укажите общий путь, например \\SERVER\Backup."),
+                ("/source", "databases") if sql && text(&data["database"]).is_empty() =>
+                    Some("Оставьте список пустым для всех доступных пользовательских баз или укажите нужные по одной на строку."),
+                ("", "destinations") => Some("Для Telegram выберите «Хранилище», затем нужное хранилище Telegram. На шаге «Архив и хранение» задайте пароль 7-Zip."),
+                ("", "retention") => Some("0 отключает соответствующее ограничение. Если везде 0, старые копии остаются в хранилище."),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint),
+                );
+            }
             col = col.child(row);
             if k == "terminate" {
                 col=col.child(div().text_sm().text_color(cx.theme().warning).child(if server{
@@ -584,6 +927,30 @@ impl Client {
             if k == "sessions" && val["block"] == true {
                 col=col.child(div().text_sm().text_color(cx.theme().muted_foreground).child("Если сеансы останутся, выгрузка отменится. Исходная блокировка восстанавливается автоматически. Пустой код разрешения создаётся на время выгрузки."));
             }
+        }
+        if files {
+            col = col.child(button(
+                cx,
+                "file-options",
+                if advanced {
+                    "Скрыть дополнительные параметры"
+                } else {
+                    "Дополнительно: маски, даты и WebDAV"
+                },
+                false,
+                |s, _, cx| {
+                    if let Some(e) = &mut s.editor {
+                        match e.capture(cx) {
+                            Ok(()) => {
+                                e.fields.clear();
+                                e.advanced = !e.advanced;
+                                s.notice.clear();
+                            }
+                            Err(err) => s.notice = err.to_string(),
+                        }
+                    }
+                },
+            ));
         }
         col
     }
@@ -611,31 +978,15 @@ impl Client {
                     self.notice="Обновите службу SteadyBackup для управления сеансами и выгрузки серверных баз.".into();
                     return;
                 }
-                if e.form == Form::Job
-                    && v["source"]["type"] == "files"
-                    && list(&v["source"]["paths"]).is_empty()
-                {
-                    self.notice = "Укажите файлы или папки для копирования".into();
-                    return;
-                }
-                if e.form == Form::Job
-                    && list(&v["destinations"]).iter().any(|d| {
-                        matches!(text(&d["type"]), "local" | "smb")
-                            && text(&d["path"]).trim().is_empty()
-                    })
-                {
-                    self.notice = "Укажите путь назначения".into();
-                    return;
-                }
-                if e.form == Form::Job
-                    && !matches!(
-                        text(&v["source"]["type"]),
-                        "one_c_update" | "one_c_download"
-                    )
-                    && list(&v["destinations"]).is_empty()
-                {
-                    self.notice = "Добавьте назначение".into();
-                    return;
+                if e.form == Form::Job {
+                    if let Some((step, message)) = job_issue(&v) {
+                        if e.step != step {
+                            e.fields.clear();
+                            e.step = step;
+                        }
+                        self.notice = message.into();
+                        return;
+                    }
                 }
                 e.form.save(v)
             }
@@ -643,9 +994,9 @@ impl Client {
             "telegram_chats" => json!({"cmd":cmd,"bot_token":v["telegram"]["bot_token"]}),
             "test_storage" => json!({"cmd":cmd,"storage":Form::Storage.save(v)["storage"]}),
             "telegram_qr_start" | "telegram_start" if self.data.status["telegram_app"] == true => {
-                let mut request=json!({"cmd":cmd,"channel":v["target"]["channel"]});
-                if cmd=="telegram_start" {
-                    request["phone"]=v["target"]["phone"].clone();
+                let mut request = json!({"cmd":cmd,"channel":v["target"]["channel"]});
+                if cmd == "telegram_start" {
+                    request["phone"] = v["target"]["phone"].clone();
                 }
                 request
             }
@@ -667,6 +1018,9 @@ impl Client {
             }
             _ => json!({"cmd":cmd,"source":v["source"]}),
         };
+        if cmd == "list_databases" {
+            e.databases.clear();
+        }
         self.request(query, cx)
     }
     pub fn render_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -675,23 +1029,63 @@ impl Client {
             return qr_panel(rows, cx);
         }
         let data = e.draft.clone();
-        let mut actions = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .child(button(cx, "save", "Сохранить", true, |s, _, c| {
-                s.send_editor("save", c)
-            }))
-            .child(button(cx, "discard", "Отмена", false, |s, _, _| {
-                if let Some(e) = &mut s.editor {
-                    e.cancel_login();
-                }
-                s.editor = None;
-                s.notice.clear()
-            }));
+        let job = e.form == Form::Job;
+        let mut layout = v_flex().flex_1().min_h_0().gap_3();
+        let mut actions = h_flex().gap_2().flex_wrap();
+        let mut next = None;
+        let mut scroll_id = "edit-scroll".to_owned();
+        if job {
+            let steps = job_steps(&data);
+            let index = steps.iter().position(|&step| step == e.step).unwrap_or(0);
+            scroll_id = format!("job-scroll-{index}");
+            let mut tabs = h_flex().gap_2().flex_wrap();
+            for (i, &step) in steps.iter().enumerate() {
+                tabs = tabs.child(button(
+                    cx,
+                    format!("step-{i}"),
+                    format!("{}. {}", i + 1, step.title()),
+                    i == index,
+                    move |s, _, cx| s.go_to_step(step, false, cx),
+                ));
+            }
+            layout = layout.child(tabs);
+            if index > 0 {
+                let prev = steps[index - 1];
+                actions =
+                    actions.child(button(cx, "prev", "Назад", false, move |s, _, cx| {
+                        s.go_to_step(prev, false, cx)
+                    }));
+            }
+            next = steps.get(index + 1).copied();
+            if let Some(step) = next {
+                actions = actions.child(button(
+                    cx,
+                    "next",
+                    format!("Далее: {}", step.title()),
+                    true,
+                    move |s, _, cx| s.go_to_step(step, true, cx),
+                ));
+            }
+        }
+        if next.is_none() || data["id"] != NIL {
+            actions = actions.child(button(
+                cx,
+                "save",
+                "Сохранить",
+                next.is_none(),
+                |s, _, c| s.send_editor("save", c),
+            ));
+        }
+        actions = actions.child(button(cx, "discard", "Отмена", false, |s, _, _| {
+            if let Some(e) = &mut s.editor {
+                e.cancel_login();
+            }
+            s.editor = None;
+            s.notice.clear()
+        }));
         let mut extra = vec![];
         match e.form {
-            Form::Job => match text(&data["source"]["type"]) {
-                "ms_sql" | "postgresql" | "mysql" => extra.push(("list_databases", "Список баз")),
+            Form::Job if e.step == Step::Source => match text(&data["source"]["type"]) {
                 "hyper_v" => extra.push(("list_vms", "Список ВМ")),
                 "ssh_files" => extra.push(("check_ssh_paths", "Проверить пути")),
                 "one_c" | "one_c_update" => extra.push(("find1c", "Найти платформу")),
@@ -759,22 +1153,141 @@ impl Client {
             } else {
                 "В этой сборке укажите API ID и API Hash. Телефон нужен только для входа по коду."
             };
-            fields=fields.child(format!("{status} {hint} Для архива 7-Zip задайте пароль в задании."));
+            fields = fields.child(format!(
+                "{status} {hint} Для архива 7-Zip задайте пароль в задании."
+            ));
         }
-        v_flex().flex_1().min_h_0().gap_3().child(actions).child(
-            div()
-                .id("edit-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(panel(cx).child(fields)),
-        )
+        let content = div()
+            .id(SharedString::from(scroll_id))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(panel(cx).child(fields));
+        if job {
+            layout.child(content).child(actions)
+        } else {
+            layout.child(actions).child(content)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{json, parse, Value};
+    use super::{
+        field_step, job_issue, job_steps, json, parse, template, toggle_choice, Form, Step, Value,
+        SOURCES,
+    };
+
+    #[test]
+    fn sftp_probe_only_fills_empty_key_for_tested_server() {
+        let mut target = template("target", "sftp");
+        target["host"] = json!("backup.example");
+        let probe = super::SftpProbe::new(&target).unwrap();
+        let key = format!("SHA256:{}", "A".repeat(43));
+        assert!(!probe.apply(&mut target, ""));
+        assert!(!probe.apply(&mut target, "invalid"));
+        target["port"] = json!(2222);
+        assert!(!probe.apply(&mut target, &key));
+        target["port"] = json!(22);
+        target["host"] = json!("other.example");
+        assert!(!probe.apply(&mut target, &key));
+        target["host"] = json!("backup.example");
+        assert!(target["host_key"].is_null());
+        assert!(probe.apply(&mut target, &key));
+        assert!(super::SftpProbe::new(&target).is_none());
+        assert!(!probe.apply(&mut target, &format!("SHA256:{}", "B".repeat(43))));
+        assert_eq!(target["host_key"], key);
+        let q = Form::Storage.save(json!({"target":target}));
+        assert_eq!(q["storage"]["target"]["host_key"], key);
+        assert!(super::SftpProbe::new(&template("target", "local")).is_none());
+    }
+
+    #[test]
+    fn single_choice_keeps_values_and_rebuilds_only_changed_types() {
+        let mut job = Form::Job.edit(Value::Null);
+        job["source"]["paths"] = json!(["docs"]);
+        super::choose_value(&mut job, "/source/type", json!("files"));
+        assert_eq!(job["source"]["paths"], json!(["docs"]));
+        super::choose_value(&mut job, "/source/type", json!("one_c"));
+        assert_eq!(job["source"], template("source", "one_c"));
+        super::choose_value(&mut job, "/source/server_base", json!(true));
+        assert_eq!(job["source"]["server_base"], true);
+        super::choose_value(&mut job, "/schedule/type", json!("weekly"));
+        assert_eq!(job["schedule"], template("schedule", "weekly"));
+        super::choose_value(&mut job, "/destinations/0/type", json!("storage"));
+        super::choose_value(&mut job, "/destinations/0/storage", json!("id-1"));
+        assert_eq!(job["destinations"][0]["storage"], "id-1");
+        let mut conn = json!({"id":"a","name":"Сервер","type":"ms_sql"});
+        super::choose_value(&mut conn, "/type", json!("postgresql"));
+        assert_eq!(conn["id"], "a");
+        assert_eq!(conn["name"], "Сервер");
+        assert_eq!(conn["type"], "postgresql");
+    }
+
+    #[test]
+    fn checkbox_updates_only_its_field_and_resets_dependent_options() {
+        let mut job = Form::Job.edit(Value::Null);
+        super::set_field(&mut job, "/archive/enabled", json!(false));
+        assert_eq!(job["archive"]["enabled"], false);
+        assert_eq!(job["enabled"], true);
+        super::set_field(&mut job, "/archive/enabled", json!(true));
+        assert_eq!(job["archive"]["enabled"], true);
+        job["source"] = template("source", "one_c");
+        job["source"]["sessions"] = json!({"block":true,"terminate":true,"deny_scheduled":true});
+        super::set_field(&mut job, "/source/sessions/block", json!(false));
+        assert_eq!(job["source"]["sessions"]["terminate"], false);
+        assert_eq!(job["source"]["sessions"]["deny_scheduled"], false);
+    }
+
+    #[test]
+    fn choices_keep_typed_names_and_weekdays() {
+        let mut names = json!(["Учёт"]);
+        toggle_choice(&mut names, "Склад");
+        assert_eq!(names, json!(["Учёт", "Склад"]));
+        toggle_choice(&mut names, "Учёт");
+        assert_eq!(names, json!(["Склад"]));
+        let mut job = Form::Job.edit(json!({
+            "name":"Обновление", "source":{"type":"one_c_update"}, "destinations":[]
+        }));
+        job["schedule"] = template("schedule", "weekly");
+        toggle_choice(&mut job["schedule"]["days"], "Mon");
+        assert_eq!(job_issue(&job).unwrap().0, Step::Schedule);
+        toggle_choice(&mut job["schedule"]["days"], "Fri");
+        assert!(job_issue(&job).is_none());
+        serde_json::from_value::<steady_core::Job>(job).unwrap();
+    }
+
+    #[test]
+    fn job_steps_cover_fields_and_skip_unused_destinations() {
+        let mut job = Form::Job.edit(Value::Null);
+        for kind in SOURCES {
+            job["source"] = template("source", kind);
+            let steps = job_steps(&job);
+            assert_eq!(steps.first(), Some(&Step::Source));
+            assert_eq!(steps.last(), Some(&Step::Schedule));
+            for key in job.as_object().unwrap().keys().filter(|k| *k != "id") {
+                let skipped = matches!(*kind, "one_c_update" | "one_c_download")
+                    && matches!(key.as_str(), "archive" | "retention" | "destinations");
+                assert_eq!(steps.contains(&field_step(key)), !skipped, "{kind}: {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn job_errors_point_to_the_right_step() {
+        let mut job = Form::Job.edit(json!({"name":"Учёт"}));
+        assert_eq!(job_issue(&job).unwrap().0, Step::Source);
+        job["source"] = template("source", "ms_sql");
+        job["source"]["server"] = json!("SERVER");
+        assert!(job_issue(&job).unwrap().1.contains("SQL Server"));
+        job["source"]["backup_dir"] = json!(r"D:\Backup");
+        assert_eq!(job_issue(&job).unwrap().0, Step::Destination);
+        job["destinations"][0]["path"] = json!(r"E:\Copies");
+        assert!(job_issue(&job).is_none());
+        job["source"] = template("source", "one_c_update");
+        job["destinations"] = json!([]);
+        assert!(job_issue(&job).is_none());
+    }
     #[test]
     fn parse_form_values() {
         assert_eq!(
